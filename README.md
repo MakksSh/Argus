@@ -1,6 +1,6 @@
 # Argus CLI — Linux alpha
 
-One explicit node, one local SOCKS5 listener, no direct fallback. Run as an ordinary user on Linux with procfs, pidfd support and system CA certificates. Use a trusted directory not writable by other users. No system service or firewall changes. All local users can reach a no-auth loopback proxy.
+Named SOCKS5 listeners with explicit nodes, one shared Xray process and no direct fallback. Run as an ordinary user on Linux with procfs, pidfd support and system CA certificates. Use a trusted directory not writable by other users. No system service or firewall changes. All local users can reach a no-auth loopback proxy.
 
 Status: `active` · Linux CLI alpha · Maintainer: [MakksSh](https://github.com/MakksSh). Operational and build instructions are below.
 
@@ -18,7 +18,7 @@ read -r NODE
 ./argus config validate --file "$ARGUS_WORKDIR/preview.json"
 ```
 
-Use a new preview filename each time. This is a standalone secret Xray JSON. Validation invokes `xray run -test -config` without starting traffic. To fetch instead of importing, use `./argus subscription fetch --url-file /private/provider.url` (owner-only regular file, HTTPS port 443, User-Agent Argus, no redirects, 4 MiB limit). No automatic refresh. Never publish the URL, source, state folder or exports. Use only a trusted provider. The catalog is replaced on a successful, even partial, import; zero valid entries preserve it. Review per-line errors. IDs ignore display names; credential or connection changes can require a new selection. Entries with the same computed ID count as skipped. This is not semantic deduplication: VMess with omitted encryption and explicit `encryption=auto` currently produce distinct IDs. Only supported link options are accepted; raw provider configs, unsupported masks, legacy XHTTP scMaxConcurrentPosts and unrecognized options are rejected.
+Use a new preview filename each time. This is a standalone secret Xray JSON. Validation invokes `xray run -test -config` without starting traffic. To fetch instead of importing, use `./argus subscription fetch --url-file /private/provider.url` (owner-only regular file, HTTPS port 443, User-Agent Argus, no redirects, 4 MiB limit). No automatic refresh. Never publish the URL, source, state folder or exports. Use only a trusted provider. The catalog is replaced on a successful, even partial, import; zero valid entries preserve it. Review per-line errors. IDs ignore display names; credential or connection changes can require a new selection. Entries with the same computed ID count as skipped. VMess with omitted encryption and explicit `encryption=auto` now share an ID. Only supported link options are accepted; raw provider configs, unsupported masks, legacy XHTTP scMaxConcurrentPosts and unrecognized options are rejected.
 
 LAN opt-in: pass both `--listen 192.168.10.1 --udp-address 192.168.10.1` with your own local RFC1918 address on generate and apply. This exposes an unauthenticated proxy to every client allowed by existing network policy. No firewall changes.
 
@@ -32,9 +32,36 @@ LAN opt-in: pass both `--listen 192.168.10.1 --udp-address 192.168.10.1` with yo
 ./argus stop
 ```
 
-Apply regenerates from the catalog, not the preview. It starts the sibling `xray` (override: `ARGUS_XRAY`), then checks verified HTTPS via SOCKS5h to https://api.ipify.org and UDP ASSOCIATE with an A query for example.com via 1.1.1.1:53. These third parties see the exit address. `latency` is combined check time, not ping. Both checks must pass within 15 seconds. A blocked target or DNS interception can also fail the check. Override with `ARGUS_CHECK_URL` (HTTPS returning a plain IP), `ARGUS_CHECK_CA` (PEM path) and `ARGUS_CHECK_DNS` (IPv4:port); keep overrides consistent between commands. Listener 127.0.0.1 and separate `--udp-address 127.0.0.1` by default. Explicitly repeat any non-default port and relay on each apply.
+Apply regenerates from the catalog, not the preview. It starts the sibling `xray` (override: `ARGUS_XRAY`), then checks verified HTTPS via SOCKS5h to https://api.ipify.org and UDP ASSOCIATE with an A query for example.com via 1.1.1.1:53. These third parties see the exit address. `latency` is combined check time, not ping. Both checks must pass within 15 seconds per connection. A blocked target or DNS interception can also fail the check. Override with `ARGUS_CHECK_URL` (HTTPS returning a plain IP), `ARGUS_CHECK_CA` (PEM path) and `ARGUS_CHECK_DNS` (IPv4:port); keep overrides consistent between commands. Listener 127.0.0.1 and separate `--udp-address 127.0.0.1` by default. Explicitly repeat non-default endpoint options with `--node`; bare `apply` reuses the saved endpoints.
 
 `start` and `restart` use the last confirmed snapshot without the catalog. `rollback` switches to the preceding confirmed snapshot. Identical live apply skips restart; use `test` to check again. A switch interrupts connections. A failed candidate restores and rechecks the previously running configuration once; a failed first start leaves the port off. Check exit code and `status`, not just IP output (it may be from recovery). If recovery fails, check targets and use `start` after fixing the issue. `status` only reports pending recovery; `stop` cancels it. No reboot service, watchdog or guaranteed power-loss recovery. Stop before replacing binaries or removing state. Do not mix with other managers.
+
+## Core and storage v1
+
+`internal/core` owns the catalog, desired settings, selection and complete revisions. `internal/storage` journals file replacement. `internal/engine` controls one Linux process, validating and checking **all** listeners before confirmation. `cmd/argus` owns the workspace lock. Each CLI invocation acquires an exclusive nonblocking directory flock; never run two managers or edit state concurrently.
+
+```sh
+# On a fresh workspace after import, read two full IDs from nodes list.
+read -r FIRST SECOND
+./argus select --name west --port 2081 --node "$FIRST"
+./argus select --name east --port 2082 --node "$SECOND"
+./argus connections
+# Replace N with the settings revision printed above, or omit --revision N.
+./argus apply --revision N
+./argus test
+./argus connections
+```
+
+Names use 1–48 ASCII letters, digits, `_` or `-`. Without `--name` the slot is `default`. `select` changes only desired settings. `apply --node ...` selects and applies **all** desired connections, including previously failed choices. `--revision` guards the desired settings, not the import timestamp or process generation. Duplicate sockets and unavailable selections fail closed. `config generate` remains a single-node preview. `status` keeps the first sorted connection for CLI compatibility; `connections` shows desired and confirmed mappings. Automatic restoration and manual rollback affect the **entire** configuration, not the desired choices. Correct failed choices before applying again. `start` only uses confirmed state. One default subscription is supported; no daemon, UI, device boot hook or automatic refresh yet.
+
+Private `ARGUS_WORKDIR` (0700, no symlinks, 0600 files):
+
+- `config/argus.json`: desired connections and subscription metadata. `config/secrets.json`: URL saved only on successful HTTPS fetch; never serve these files. Web and persisted probe settings are reserved; probe overrides currently use environment variables.
+- `data/catalog.json`: available nodes and still-referenced missing nodes. `data/state.json`: process lease, generation, last import summary, change outcome and exact confirmed/previous bytes for recovery. These four documents use version 1, document kind and a payload checksum (accidental damage detection, not encryption or authentication).
+- `runtime/active.json` and `previous.json`: standalone Xray JSON, rematerialized from valid state on open. `pending.json` only during a switch. Per-process launch files are leases, not confirmation. Never point a service at a pending file.
+- `backup/`: original migration files and a transient, versioned checksummed redo journal. The 32 MiB transaction limit applies to changed JSON in aggregate. The journal is synced before publishing target files by same-directory rename and directory sync. If publication is interrupted, reopen under lock to finish replay; do not assume an I/O error means rollback. Raw readers can see intermediate files. `status` replays storage but does not signal processes. A runtime interruption is recovered on the next runtime mutation or test. No guarantee of physical power-loss safety without device tests.
+
+**Upgrade from CLI 369f4d1:** preserve the private root and back it up while quiescent. Use the same `ARGUS_WORKDIR` (do not change it to the binary directory). First `status` adopts the old top-level `catalog.json` and/or `runtime.json` and copies them into `backup/` without deleting the originals. Unknown formats fail closed. Do not mix versions: legacy files are frozen, not live mirrors. On corruption, preserve the entire directory; never delete the journal or use `pending.json` as a fallback. Recover a damaged manager state from a consistent external backup, not by splicing files. To downgrade, stop the new instance, restore the pre-upgrade directory and binaries together and verify before starting. Never use an old copy to signal a running process.
 
 ## Build and reproduce
 
@@ -54,5 +81,7 @@ make package  # or XRAY_SRC=/path/to/pinned/Xray-core make package
 (cd build && sha256sum -c SHA256SUMS)
 python3 scripts/integration_loopback.py --argus build/linux-amd64/argus --xray build/linux-amd64/xray
 ```
+
+Optional: append `--legacy-argus /path/to/369f4d1/argus` to the integration command to adopt a running two-revision fixture, assert PID continuity, and test rollback. The suite also checks two concurrent listeners and failure of the second route.
 
 Packages in build/ contain static Linux binaries and upstream notices. The integration uses two isolated VLESS exits with distinct synthetic HTTPS responses, a local TLS trust root, real DNS datagrams, a closed upstream and the production CLI. It does not establish provider reachability or NanoPi compatibility. Test on a separate port, not on live infrastructure.

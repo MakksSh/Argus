@@ -1,9 +1,10 @@
-package main
+package engine
 
 import (
 	"encoding/json"
-	"github.com/MakksSh/Argus/internal/subscription"
 	"testing"
+
+	"github.com/MakksSh/Argus/internal/subscription"
 )
 
 func TestExplicitLAN(t *testing.T) {

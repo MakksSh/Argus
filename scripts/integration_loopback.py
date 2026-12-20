@@ -74,8 +74,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--argus', required=True)
     parser.add_argument('--xray', required=True)
+    parser.add_argument('--legacy-argus', help='optional 369f4d1 binary for upgrade test')
     args = parser.parse_args()
     binary = str(Path(args.argus).resolve())
+    current = binary
+    if args.legacy_argus:
+        binary = str(Path(args.legacy_argus).resolve())
     xray = str(Path(args.xray).resolve())
     host = '127.0.0.1'
     with ExitStack() as stack:
@@ -161,7 +165,15 @@ def main():
         apply(a)
         assert status()['pid']==pid
         apply(b)
-        verify(b,2)
+        pid_b = verify(b,2)
+        if args.legacy_argus:
+            state = root / 'state'
+            legacy = {key: (state / key).read_bytes() for key in ('catalog.json', 'runtime.json')}
+            binary = current
+            assert verify(b,2) == pid_b
+            for key, contents in legacy.items():
+                assert (state / 'backup' / key).read_bytes() == contents == (state / key).read_bytes()
+            print('PASS: upgrade preserves running PID, catalog and exact v0 backups')
         cli('rollback')
         verify(a,1)
         apply(bad,fail=True)
@@ -171,6 +183,30 @@ def main():
         assert status()['state']=='stopped'
         cli('start')
         verify(a,1)
+        # Two listeners, two distinct upstreams, one managed process.
+        apply(a)
+        second = str(free_port(socket.SOCK_STREAM))
+        previous = status()['pid']
+        cli('select','--name','second','--node',b,'--port',second)
+        assert status()['pid']==previous
+        cli('apply')
+        shared = status()['pid']
+        assert shared != previous
+        def both():
+            before = dns.hits
+            out = cli('test')
+            assert out.count('udp=ok')==2 and dns.hits>=before+2
+            assert 'ip=192.0.2.1 ' in out and 'ip=192.0.2.2 ' in out
+            assert 'relay=127.0.0.1:' in out and 'relay=127.0.0.2:' in out
+            print('shared',status()['pid'],out.strip())
+        both()
+        cli('apply')
+        assert status()['pid']==shared
+        cli('apply','--name','second','--node',bad,'--port',second,fail=True)
+        both()
+        cli('rollback')
+        verify(a,1)
+        print('PASS: two listeners, one process, rejected second route restores both')
         print('PASS: first failure, no-op PID, A/B switch, rollback, automatic restore, restart, stop/start')
 
 

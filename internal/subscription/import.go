@@ -221,6 +221,18 @@ func outboundID(raw json.RawMessage, network, security string) (string, error) {
 		return "", err
 	}
 	delete(outbound, "tag")
+	// In the pinned VMess converter a missing cipher means AUTO. Preserve
+	// the old implicit ID and migrate explicit AUTO aliases on upgrade.
+	if string(outbound["protocol"]) == `"vmess"` {
+		var settings map[string]json.RawMessage
+		if err := json.Unmarshal(outbound["settings"], &settings); err != nil {
+			return "", err
+		}
+		if string(settings["security"]) == `"auto"` {
+			delete(settings, "security")
+			outbound["settings"], _ = json.Marshal(settings)
+		}
+	}
 	stream := make(map[string]json.RawMessage)
 	if settings := outbound["streamSettings"]; settings != nil {
 		if err := json.Unmarshal(settings, &stream); err != nil {
@@ -236,4 +248,19 @@ func outboundID(raw json.RawMessage, network, security string) (string, error) {
 	}
 	id := sha256.Sum256(canonical)
 	return hex.EncodeToString(id[:12]), nil
+}
+
+// CanonicalID re-evaluates an existing VMess identity during v0 adoption.
+func CanonicalID(n Node) (string, error) {
+	if n.Protocol != "vmess" {
+		return n.ID, nil
+	}
+	return outboundID(n.Outbound, n.Network, n.Security)
+}
+
+// SnapshotVMessID derives identity from a confirmed outbound, even if a
+// later catalog no longer includes its old explicit AUTO variant.
+func SnapshotVMessID(raw json.RawMessage) (string, error) {
+	n, e := nodeFromOutbound("vmess", raw)
+	return n.ID, e
 }

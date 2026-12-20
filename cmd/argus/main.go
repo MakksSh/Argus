@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,18 +13,18 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/MakksSh/Argus/internal/core"
+	"github.com/MakksSh/Argus/internal/engine"
+	"github.com/MakksSh/Argus/internal/storage"
 	"github.com/MakksSh/Argus/internal/subscription"
 )
 
-type catalog struct {
-	Nodes []subscription.Node `json:"nodes"`
-}
+type catalog = core.Catalog
 
 func main() {
 	subscription.SilenceCoreLogs()
@@ -34,7 +33,8 @@ func main() {
 argus nodes list                         ID protocol network security name
 argus config generate --node ID --out NEW_FILE [--listen 127.0.0.1 --port 2081 --udp-address 127.0.0.1]
 argus config validate --file FILE [--xray PATH]
-argus apply --node ID [--listen 127.0.0.1 --port 2081 --udp-address 127.0.0.1]
+argus connections | select --name NAME --node ID [--port PORT] [--revision N]
+argus apply [--name NAME --node ID] [--revision N] [--listen 127.0.0.1 --port 2081 --udp-address 127.0.0.1]
 argus status | test | rollback | start | restart | stop
 apply runs HTTPS (api.ipify.org) and UDP DNS (1.1.1.1) via the selected node.
 LAN: explicitly set --listen and --udp-address to the same private IPv4. No authentication!
@@ -59,25 +59,19 @@ func run(args []string) error {
 		}
 		workdir = filepath.Join(home, ".local", "state", "argus")
 	}
-	if err := os.MkdirAll(workdir, 0700); err != nil {
-		return fmt.Errorf("create private work directory: %w", err)
-	}
-	dir, e := os.Open(workdir)
+	dir, e := storage.LockRoot(workdir)
 	if e != nil {
-		return errors.New("cannot open state directory")
+		return e
 	}
 	defer dir.Close()
-	st, e := dir.Stat()
-	l, le := os.Lstat(workdir)
-	if e != nil || le != nil || !st.IsDir() || !os.SameFile(st, l) || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-		return errors.New("ARGUS_WORKDIR must be a private directory owned by you (0700)")
-	}
-	if syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return errors.New("state busy or locking unavailable")
-	}
 	switch args[0] {
-	case "apply", "start", "stop", "restart", "rollback", "status", "test":
-		return runtimeCommand(workdir, args)
+	case "connections":
+		if len(args) != 1 {
+			return errors.New("usage: argus connections")
+		}
+		return connections(workdir)
+	case "apply", "select", "start", "stop", "restart", "rollback", "status", "test":
+		return engine.Command(workdir, args)
 	case "subscription":
 		if len(args) < 2 || (args[1] != "import" && args[1] != "fetch") {
 			return errors.New("usage: argus subscription import --file PATH | --url-file PATH")
@@ -119,6 +113,7 @@ func importSubscription(workdir string, args []string) error {
 		return errors.New("provide exactly one of --file and --url-file")
 	}
 	var input []byte
+	var providerURL string
 	var err error
 	if *filePath != "" {
 		f, e := os.Open(*filePath)
@@ -145,24 +140,21 @@ func importSubscription(workdir string, args []string) error {
 		if e != nil || len(rawURL) > 8192 {
 			return errors.New("invalid URL file")
 		}
-		input, err = fetchSubscription(strings.TrimSpace(string(rawURL)))
+		providerURL = strings.TrimSpace(string(rawURL))
+		input, err = fetchSubscription(providerURL)
 	}
 	if err != nil {
 		return fmt.Errorf("read subscription source: %w", err)
 	}
-	result, err := subscription.ImportText(string(input))
+	repo, e := core.Open(workdir)
+	if e != nil {
+		return e
+	}
+	result, err := repo.Import(string(input), providerURL)
 	for _, issue := range result.Issues {
 		fmt.Fprintf(os.Stderr, "line %d: %s\n", issue.Line, issue.Reason)
 	}
 	if err != nil {
-		return err
-	}
-	encoded, err := json.Marshal(catalog{Nodes: result.Nodes})
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(workdir, "catalog.json")
-	if err := atomicPrivateWrite(path, encoded); err != nil {
 		return err
 	}
 	fmt.Printf("accepted=%d rejected=%d skipped=%d\n", result.Accepted, result.Rejected, result.Skipped)
@@ -317,10 +309,13 @@ func generateConfig(workdir string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := guardExport(workdir, *outPath); err != nil {
+		return err
+	}
 	if _, err := os.Lstat(*outPath); !os.IsNotExist(err) {
 		return errors.New("use a new output path")
 	}
-	if err := publishPrivate(*outPath, encoded, false); err != nil {
+	if err := storage.PublishPrivate(*outPath, encoded, false); err != nil {
 		return err
 	}
 	sum := sha256.Sum256(encoded)
@@ -340,75 +335,71 @@ func validateConfig(args []string) error {
 		return errors.New("--file required")
 	}
 	if *xrayPath == "" {
-		p, e := runtimeBinary()
+		p, e := engine.Binary()
 		if e != nil {
 			return e
 		}
 		*xrayPath = p
 	}
-	if err := validateXray(*xrayPath, *configPath); err != nil {
+	if err := engine.Validate(*xrayPath, *configPath); err != nil {
 		return err
 	}
 	fmt.Println("configuration valid")
 	return nil
 }
-func validateXray(binary, path string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, "run", "-test", "-config", path)
-	cmd.Env = []string{}
-	if err := cmd.Run(); err != nil {
-		return errors.New("Xray validation failed or timed out")
+
+func readCatalog(workdir string) (catalog, error) {
+	repo, e := core.Open(workdir)
+	if e != nil {
+		return catalog{}, e
+	}
+	return repo.Catalog()
+}
+
+func connections(dir string) error {
+	repo, e := core.Open(dir)
+	if e != nil {
+		return e
+	}
+	cfg, e := repo.Settings()
+	if e != nil {
+		return e
+	}
+	s, e := repo.State()
+	if e != nil {
+		return e
+	}
+	fmt.Printf("revision=%d generation=%d last_change=%s\n", cfg.Revision, s.Generation, s.LastChange)
+	for _, c := range cfg.Connections {
+		fmt.Printf("desired\t%s\t%s\t%s:%d\t%s\n", c.Name, c.Node, c.Listen, c.Port, c.Relay)
+	}
+	for _, c := range s.Current.Routes() {
+		fmt.Printf("confirmed\t%s\t%s\t%s:%d\t%s\n", c.Name, c.Node, c.Listen, c.Port, c.Relay)
 	}
 	return nil
 }
 
-func readCatalog(workdir string) (catalog, error) {
-	data, err := os.ReadFile(filepath.Join(workdir, "catalog.json"))
-	if err != nil {
-		return catalog{}, errors.New("catalog unavailable; import a subscription first")
+// A preview must not become a managed or launch file, even via a parent alias.
+func guardExport(root, out string) error {
+	parent, e := os.Stat(filepath.Dir(out))
+	if errors.Is(e, os.ErrNotExist) {
+		return nil
 	}
-	var result catalog
-	if err := json.Unmarshal(data, &result); err != nil {
-		return catalog{}, errors.New("catalog is corrupt; previous file was preserved")
+	if e != nil {
+		return errors.New("cannot inspect export directory")
 	}
-	return result, nil
-}
-
-func atomicPrivateWrite(path string, data []byte) error { return publishPrivate(path, data, true) }
-func publishPrivate(path string, data []byte, replace bool) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return errors.New("could not create private output directory")
-	}
-	temp, err := os.CreateTemp(dir, ".argus-*.tmp")
-	if err != nil {
-		return errors.New("could not create private temporary file")
-	}
-	tempPath := temp.Name()
-	defer os.Remove(tempPath)
-	if err := temp.Chmod(0600); err != nil {
-		_ = temp.Close()
-		return errors.New("could not restrict temporary file permissions")
-	}
-	if _, err := temp.Write(data); err != nil {
-		_ = temp.Close()
-		return errors.New("could not write private output")
-	}
-	if err := temp.Sync(); err != nil {
-		_ = temp.Close()
-		return errors.New("could not sync private output")
-	}
-	if err := temp.Close(); err != nil {
-		return errors.New("could not close private output")
-	}
-	// Publish exports without replacing another writer's output, even across workdirs.
-	install := os.Rename
-	if !replace {
-		install = os.Link
-	}
-	if err := install(tempPath, path); err != nil {
-		return errors.New("could not atomically install private output")
+	for _, dir := range []string{"config", "data", "runtime", "backup", "."} {
+		info, e := os.Stat(filepath.Join(root, dir))
+		if e != nil {
+			return errors.New("cannot verify managed paths")
+		}
+		if !os.SameFile(parent, info) {
+			continue
+		}
+		name := filepath.Base(out)
+		if dir != "." || strings.HasPrefix(name, "runtime-") || name == "runtime.json" || name == "catalog.json" {
+			return errors.New("reserved Argus output path")
+		}
 	}
 	return nil
 }

@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package engine
 
 import (
 	"encoding/json"
@@ -80,12 +80,17 @@ func runtimeFakeXray(path string) error {
 func runtimeFixture(t *testing.T) (string, int) {
 	t.Helper()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("ARGUS_XRAY", binary)
-	data, err := json.Marshal(catalog{Nodes: []subscription.Node{
+	data, err := json.Marshal(struct {
+		Nodes []subscription.Node `json:"nodes"`
+	}{Nodes: []subscription.Node{
 		runtimeVLESSNode(runtimeNodeA, 10001),
 		runtimeVLESSNode(runtimeNodeB, 10002),
 		runtimeVLESSNode(runtimeNodeC, 10003),
@@ -241,7 +246,7 @@ func TestRuntimeRestoresAndKeepsConfirmedRollback(t *testing.T) {
 	if marker, err := runtimeReadMarker(port); err == nil {
 		t.Fatalf("stop left a listener: %q", marker)
 	}
-	if err := os.Remove(filepath.Join(dir, "catalog.json")); err != nil {
+	if err := os.Remove(filepath.Join(dir, "data/catalog.json")); err != nil {
 		t.Fatal(err)
 	}
 	if err := call("start"); err != nil {

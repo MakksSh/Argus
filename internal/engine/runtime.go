@@ -1,18 +1,16 @@
 //go:build linux
 
-package main
+package engine
 
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -23,80 +21,36 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/MakksSh/Argus/internal/subscription"
+	"github.com/MakksSh/Argus/internal/core"
+	"github.com/MakksSh/Argus/internal/storage"
 )
 
 const (
-	runtimeListen         = "127.0.0.1"
-	runtimeReadyTimeout   = 3 * time.Second
-	runtimeStopTimeout    = 2 * time.Second
-	runtimePollInterval   = 30 * time.Millisecond
-	runtimeStateName      = "runtime.json"
+	runtimeReadyTimeout = 3 * time.Second
+	runtimeStopTimeout  = 2 * time.Second
+	runtimePollInterval = 30 * time.Millisecond
+
 	runtimeValidationName = "runtime-candidate.json"
 )
 
-// One atomic manifest commits both snapshots, the launch identity and the
-// recovery intent. Config holds the exact bytes that passed validation and both
-// traffic checks; the catalog is not needed to start or roll back a snapshot.
-type runtimeRevision struct {
-	Node   string `json:"node"`
-	Port   int    `json:"port"`
-	Relay  string `json:"relay"`
-	Config []byte `json:"config"`
-}
-
-type runtimeLaunch struct {
-	Token string `json:"token"`
-	PID   int    `json:"pid"` // Zero: the process may exist but its PID was not published.
-}
-
-type runtimePending struct {
-	Restore bool `json:"restore"` // The confirmed snapshot had been running.
-}
-
-type runtimeState struct {
-	Current  *runtimeRevision `json:"current,omitempty"`
-	Previous *runtimeRevision `json:"previous,omitempty"`
-	Process  *runtimeLaunch   `json:"process,omitempty"`
-	Pending  *runtimePending  `json:"pending,omitempty"`
-}
+type runtimeRevision = core.Revision
+type runtimeLaunch = core.Launch
+type runtimeState = core.State
+type runtimePending = core.Pending
 
 type runtimeController struct {
-	dir      string
-	state    runtimeState
-	validate func(string, string) error
-	check    func(int, string) error
+	repo      *core.Repository
+	candidate []byte
+	uncertain bool
+	dir       string
+	state     runtimeState
+	validate  func(string, string) error
+	check     func(int, string) error
 }
 
-// The caller must hold the exclusive workdir lock for the entire command.
-func runtimeCommand(workdir string, args []string) error {
-	return runtimeDispatch(workdir, args, validateXray, checkTraffic)
-}
-
-func runtimeDispatch(workdir string, args []string, validate func(string, string) error, check func(int, string) error) error {
-	if len(args) == 0 {
-		return errors.New("usage: argus apply|start|stop|restart|rollback|status|test")
-	}
-	var candidate *runtimeRevision
-	switch args[0] {
-	case "apply":
-		var err error
-		candidate, err = runtimeCandidate(workdir, args[1:])
-		if err != nil {
-			return err
-		}
-	case "start", "stop", "restart", "rollback", "status", "test":
-		if len(args) != 1 {
-			return fmt.Errorf("usage: argus %s", args[0])
-		}
-	default:
-		return errors.New("usage: argus apply|start|stop|restart|rollback|status|test")
-	}
-
+func execute(workdir, action string, options []string, validate func(string, string) error, check func(int, string) error) error {
 	dir, err := filepath.Abs(workdir)
-	if err == nil {
-		dir, err = filepath.EvalSymlinks(dir)
-	}
+
 	if err != nil {
 		return errors.New("runtime work directory is unavailable")
 	}
@@ -104,10 +58,10 @@ func runtimeDispatch(workdir string, args []string, validate func(string, string
 	if err := r.load(); err != nil {
 		return err
 	}
-	if args[0] == "status" {
+	if action == "status" {
 		return r.status()
 	}
-	if args[0] == "stop" {
+	if action == "stop" {
 		return r.stop()
 	}
 	if r.state.Pending != nil {
@@ -116,12 +70,13 @@ func runtimeDispatch(workdir string, args []string, validate func(string, string
 		}
 	}
 
+	var candidate *core.Revision
 	live, err := r.livePID()
 	if err != nil {
 		return err
 	}
 	current := r.state.Current
-	switch args[0] {
+	switch action {
 	case "test":
 		if live == 0 || current == nil {
 			return errors.New("confirmed Xray is not running")
@@ -134,7 +89,7 @@ func runtimeDispatch(workdir string, args []string, validate func(string, string
 		if current == nil {
 			return errors.New("no confirmed Xray configuration; apply a node first")
 		}
-		if args[0] == "start" && live != 0 {
+		if action == "start" && live != 0 {
 			return nil
 		}
 		candidate = current
@@ -144,6 +99,10 @@ func runtimeDispatch(workdir string, args []string, validate func(string, string
 			return errors.New("no previous confirmed Xray configuration")
 		}
 	case "apply":
+		candidate, err = runtimeCandidate(workdir, options)
+		if err != nil {
+			return err
+		}
 		if current != nil && bytes.Equal(candidate.Config, current.Config) {
 			if live != 0 {
 				return nil
@@ -154,127 +113,34 @@ func runtimeDispatch(workdir string, args []string, validate func(string, string
 	return r.change(candidate, live != 0)
 }
 
-func runtimeCandidate(workdir string, args []string) (*runtimeRevision, error) {
-	flags := flag.NewFlagSet("apply", flag.ContinueOnError)
-	flags.SetOutput(io.Discard) // flag errors may repeat secret input.
-	nodeID := flags.String("node", "", "")
-	portText := flags.String("port", "2081", "")
-	listen := flags.String("listen", runtimeListen, "")
-	udp := flags.String("udp-address", runtimeListen, "")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return nil, errors.New("usage: argus apply --node FULLID [--port PORT] [--listen 127.0.0.1] [--udp-address IP]")
-	}
-	if !runtimeHex(*nodeID, 24) {
-		return nil, errors.New("apply requires a full node ID")
-	}
-	relay, err := netip.ParseAddr(*udp)
-	if err != nil || !runtimeUsableRelay(relay) || *listen != runtimeBind(*udp) {
-		return nil, errors.New("use 127.0.0.1 with loopback relay or matching private IPv4 --listen and --udp-address")
-	}
-	port, err := subscription.ParsePort(*portText)
-	if err != nil {
-		return nil, err
-	}
-	items, err := readCatalog(workdir)
-	if err != nil {
-		return nil, err
-	}
-	for _, node := range items.Nodes {
-		if node.ID != *nodeID {
-			continue
-		}
-		cfg, err := subscription.GenerateConfig(node, *listen, port, relay.String())
-		if err != nil {
-			return nil, errors.New("could not generate runtime configuration")
-		}
-		encoded, err := cfg.JSON()
-		if err != nil {
-			return nil, errors.New("could not encode runtime configuration")
-		}
-		return &runtimeRevision{Node: node.ID, Port: port, Relay: relay.String(), Config: encoded}, nil
-	}
-	return nil, errors.New("requested node ID does not exist")
-}
-
-func runtimeHex(s string, size int) bool {
-	if len(s) != size {
-		return false
-	}
-	for _, c := range s {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 func (r *runtimeController) load() error {
-	data, err := os.ReadFile(filepath.Join(r.dir, runtimeStateName))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	repo, e := core.Open(r.dir)
+	if e != nil {
+		return e
 	}
-	if err != nil {
-		return errors.New("could not read runtime state")
-	}
-	var s runtimeState
-	if json.Unmarshal(data, &s) != nil || !runtimeValidRevision(s.Current) || !runtimeValidRevision(s.Previous) ||
-		(s.Current == nil && (s.Previous != nil || s.Pending == nil && s.Process != nil || s.Pending != nil && s.Pending.Restore)) ||
-		(s.Process != nil && (!runtimeHex(s.Process.Token, 32) || s.Process.PID < 0 || s.Process.PID == 1 || s.Process.PID == 0 && s.Pending == nil)) {
-		return errors.New("runtime state is corrupt; no process was changed")
-	}
-	r.state = s
-	return nil
+	r.repo = repo
+	r.state, e = repo.State()
+	return e
 }
 
-func runtimeValidRevision(rev *runtimeRevision) bool {
-	if rev == nil {
-		return true
-	}
-	if !runtimeHex(rev.Node, 24) || rev.Port < 1 || rev.Port > 65535 {
-		return false
-	}
-	if ip, err := netip.ParseAddr(rev.Relay); err != nil || !runtimeUsableRelay(ip) {
-		return false
-	}
-	var cfg subscription.Config
-	if json.Unmarshal(rev.Config, &cfg) != nil || len(cfg.Inbounds) != 1 || len(cfg.Outbounds) != 1 {
-		return false
-	}
-	in := cfg.Inbounds[0]
-	return in.Listen == runtimeBind(rev.Relay) && in.Protocol == "socks" && in.Settings.UDP && in.Port == rev.Port && in.Settings.IP == rev.Relay
-}
+func runtimeValidRevision(rev *runtimeRevision) bool { return core.ValidRevision(rev) }
 
-func runtimeUsableRelay(ip netip.Addr) bool {
-	return ip.Is4() && (ip.IsLoopback() || ip.IsPrivate())
-}
-
-// LAN requires identical explicit addresses; loopback supports an independent relay.
-func runtimeBind(relay string) string {
-	if ip, e := netip.ParseAddr(relay); e == nil && ip.Is4() && ip.IsPrivate() {
-		return relay
-	}
-	return runtimeListen
-}
+func runtimeBind(relay string) string { return core.Bind(relay) }
 
 func (r *runtimeController) save(s runtimeState) error {
-	data, err := json.Marshal(s)
-	if err != nil {
-		return errors.New("could not encode runtime state")
+	if r.repo == nil {
+		repo, e := core.Open(r.dir)
+		if e != nil {
+			return e
+		}
+		r.repo = repo
 	}
-	if err := atomicPrivateWrite(filepath.Join(r.dir, runtimeStateName), data); err != nil {
-		return errors.New("could not publish runtime state")
+	next, e := r.repo.Save(s, r.candidate)
+	if e != nil {
+		r.uncertain = true
+		return fmt.Errorf("runtime publication failed; reopen before recovery: %w", e)
 	}
-	// Rename already committed in this filesystem view. If the directory fsync
-	// fails, report uncertain durability rather than undoing a published commit.
-	r.state = s
-	dir, err := os.Open(r.dir)
-	if err != nil {
-		return errors.New("runtime state was published but its durability is uncertain")
-	}
-	defer dir.Close()
-	if err := dir.Sync(); err != nil {
-		return errors.New("runtime state was published but its durability is uncertain")
-	}
+	r.state = next
 	return nil
 }
 
@@ -321,7 +187,7 @@ func (r *runtimeController) stop() error {
 	return r.save(s)
 }
 
-func runtimeBinary() (string, error) {
+func Binary() (string, error) {
 	binary := os.Getenv("ARGUS_XRAY")
 	if binary == "" {
 		exe, err := os.Executable()
@@ -342,7 +208,7 @@ func runtimeBinary() (string, error) {
 
 func (r *runtimeController) validateRevision(binary string, rev *runtimeRevision) error {
 	path := filepath.Join(r.dir, runtimeValidationName)
-	if err := atomicPrivateWrite(path, rev.Config); err != nil {
+	if err := storage.WritePrivate(path, rev.Config); err != nil {
 		return errors.New("could not stage private Xray configuration")
 	}
 	defer os.Remove(path)
@@ -353,18 +219,30 @@ func (r *runtimeController) validateRevision(binary string, rev *runtimeRevision
 }
 
 func (r *runtimeController) change(rev *runtimeRevision, wasRunning bool) error {
-	binary, err := runtimeBinary()
+	binary, err := Binary()
 	if err != nil {
 		return err
 	}
 	if err := r.validateRevision(binary, rev); err != nil {
 		return err
 	}
-	if !wasRunning || rev.Port != r.state.Current.Port || runtimeBind(rev.Relay) != runtimeBind(r.state.Current.Relay) {
-		if err := runtimeCheckPort(rev.Port, runtimeBind(rev.Relay)); err != nil {
-			return err
+	for _, c := range rev.Routes() {
+		held := false
+		if wasRunning {
+			for _, live := range r.state.Current.Routes() {
+				if c.Port == live.Port && c.Listen == live.Listen {
+					held = true
+					break
+				}
+			}
+		}
+		if !held {
+			if e := runtimeCheckPort(c.Port, c.Listen); e != nil {
+				return e
+			}
 		}
 	}
+	r.candidate = rev.Config
 	s := r.state
 	s.Pending = &runtimePending{Restore: wasRunning}
 	if err := r.save(s); err != nil {
@@ -374,6 +252,9 @@ func (r *runtimeController) change(rev *runtimeRevision, wasRunning bool) error 
 		return err // Leave the journal for a later recovery or stop.
 	}
 	if err := r.launch(binary, rev); err != nil {
+		if r.uncertain {
+			return err
+		}
 		if recoveryErr := r.recover(); recoveryErr != nil {
 			return fmt.Errorf("%w; recovery failed: %w", err, recoveryErr)
 		}
@@ -387,12 +268,8 @@ func (r *runtimeController) change(rev *runtimeRevision, wasRunning bool) error 
 		s.Previous, s.Current = s.Current, rev
 	}
 	s.Pending = nil
+	s.LastChange = "confirmed"
 	if err := r.save(s); err != nil {
-		if r.state.Pending != nil { // The new snapshot was not published.
-			if recoveryErr := r.recover(); recoveryErr != nil {
-				return fmt.Errorf("%w; recovery failed: %w", err, recoveryErr)
-			}
-		}
 		return err
 	}
 	return nil
@@ -405,12 +282,16 @@ func (r *runtimeController) recover() error {
 	var restoreErr error
 	if r.state.Pending.Restore {
 		rev := r.state.Current
-		binary, err := runtimeBinary()
+		binary, err := Binary()
 		if err == nil {
 			err = r.validateRevision(binary, rev)
 		}
 		if err == nil {
+			r.candidate = rev.Config
 			err = r.launch(binary, rev)
+			if r.uncertain {
+				return err
+			}
 		}
 		if err != nil {
 			restoreErr = fmt.Errorf("confirmed Xray could not be restored: %w", err)
@@ -421,6 +302,10 @@ func (r *runtimeController) recover() error {
 	}
 	s := r.state
 	s.Pending = nil
+	s.LastChange = "rejected"
+	if restoreErr != nil {
+		s.LastChange = "restore_failed"
+	}
 	return errors.Join(restoreErr, r.save(s))
 }
 
@@ -434,8 +319,10 @@ func runtimeCheckPort(port int, bind string) error {
 }
 
 func (r *runtimeController) launch(binary string, rev *runtimeRevision) error {
-	if err := runtimeCheckPort(rev.Port, runtimeBind(rev.Relay)); err != nil {
-		return err
+	for _, c := range rev.Routes() {
+		if e := runtimeCheckPort(c.Port, c.Listen); e != nil {
+			return e
+		}
 	}
 	self, err := os.FindProcess(os.Getpid())
 	if err != nil {
@@ -458,7 +345,7 @@ func (r *runtimeController) launch(binary string, rev *runtimeRevision) error {
 		return err
 	}
 	path := r.configPath(&proc)
-	if err := atomicPrivateWrite(path, rev.Config); err != nil {
+	if err := storage.WritePrivate(path, rev.Config); err != nil {
 		return errors.New("could not install private Xray launch configuration")
 	}
 	cmd := exec.Command(binary, "run", "-config", path)
@@ -481,27 +368,35 @@ func (r *runtimeController) launch(binary string, rev *runtimeRevision) error {
 	}
 	_ = lease.Close() // The running child holds the lease independently of this CLI.
 	go func() { _ = cmd.Wait() }()
+	s = r.state
 	s.Process = &runtimeLaunch{Token: proc.Token, PID: cmd.Process.Pid}
 	if err := r.save(s); err != nil {
 		return err
 	}
-	if err := r.waitReady(s.Process.PID, rev.Port, runtimeBind(rev.Relay)); err != nil {
-		return err
+	for _, c := range rev.Routes() {
+		if e := r.waitReady(s.Process.PID, c.Port, c.Listen); e != nil {
+			return e
+		}
 	}
 	return r.checkRunning(s.Process.PID, rev)
 }
 
 func (r *runtimeController) checkRunning(pid int, rev *runtimeRevision) error {
-	if err := r.check(rev.Port, rev.Relay); err != nil {
-		var failure *probeFailure
-		if errors.As(err, &failure) {
-			return fmt.Errorf("%s check failed; verify upstream and check target", failure.stage)
+	for _, c := range rev.Routes() {
+		if !runtimeOwnsListener(pid, c.Port, c.Listen) {
+			return errors.New("Xray does not own the expected listener")
 		}
-		return errors.New("candidate Xray traffic check failed")
-	}
-	live, err := r.livePID()
-	if err != nil || live != pid || !runtimeOwnsListener(pid, rev.Port, runtimeBind(rev.Relay)) {
-		return errors.New("Xray stopped serving during the traffic check")
+		if err := r.check(c.Port, c.Relay); err != nil {
+			var failure *probeFailure
+			if errors.As(err, &failure) {
+				return fmt.Errorf("%s check failed; verify upstream and check target", failure.stage)
+			}
+			return errors.New("candidate Xray traffic check failed")
+		}
+		live, err := r.livePID()
+		if err != nil || live != pid || !runtimeOwnsListener(pid, c.Port, c.Listen) {
+			return errors.New("Xray stopped serving during the traffic check")
+		}
 	}
 	return nil
 }
@@ -771,4 +666,15 @@ func runtimeListenerIn(path, address string, sockets map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+func Validate(binary, path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "run", "-test", "-config", path)
+	cmd.Env = []string{}
+	if err := cmd.Run(); err != nil {
+		return errors.New("Xray validation failed or timed out")
+	}
+	return nil
 }
