@@ -1,6 +1,6 @@
 # Argus CLI — Linux alpha
 
-Named SOCKS5 listeners with explicit nodes, one shared Xray process and no direct fallback. Run as an ordinary user on Linux with procfs, pidfd support and system CA certificates. Use a trusted directory not writable by other users. No system service or firewall changes. All local users can reach a no-auth loopback proxy.
+Named SOCKS5 listeners with explicit nodes, one shared Xray process and no direct fallback. Run as an ordinary user on Linux with procfs, pidfd support and system CA certificates. Use a trusted directory not writable by other users. The binaries do not install services or change the firewall. All local users can reach a no-auth loopback proxy.
 
 Status: `active` · Linux CLI alpha · Maintainer: [MakksSh](https://github.com/MakksSh). Operational and build instructions are below.
 
@@ -38,7 +38,7 @@ Apply regenerates from the catalog, not the preview. It starts the sibling `xray
 
 ## Core and storage v1
 
-`internal/core` owns the catalog, desired settings, selection and complete revisions. `internal/storage` journals file replacement. `internal/engine` controls one Linux process, validating and checking **all** listeners before confirmation. `cmd/argus` owns the workspace lock. Each CLI invocation acquires an exclusive nonblocking directory flock; never run two managers or edit state concurrently.
+`internal/core` owns the catalog, desired settings, selection and complete revisions. `internal/storage` journals file replacement. `internal/engine` controls one Linux process, validating and checking **all** listeners before confirmation. `cmd/argus` owns the workspace lock. Each standalone invocation or long-running manager acquires an exclusive nonblocking directory flock; never run two managers or edit state concurrently.
 
 ```sh
 # On a fresh workspace after import, read two full IDs from nodes list.
@@ -52,7 +52,7 @@ read -r FIRST SECOND
 ./argus connections
 ```
 
-Names use 1–48 ASCII letters, digits, `_` or `-`. Without `--name` the slot is `default`. `select` changes only desired settings. `apply --node ...` selects and applies **all** desired connections, including previously failed choices. `--revision` guards the desired settings, not the import timestamp or process generation. Duplicate sockets and unavailable selections fail closed. `config generate` remains a single-node preview. `status` keeps the first sorted connection for CLI compatibility; `connections` shows desired and confirmed mappings. Automatic restoration and manual rollback affect the **entire** configuration, not the desired choices. Correct failed choices before applying again. `start` only uses confirmed state. One default subscription is supported; no daemon, UI, device boot hook or automatic refresh yet.
+Names use 1–48 ASCII letters, digits, `_` or `-`. Without `--name` the slot is `default`. `select` changes only desired settings. `apply --node ...` selects and applies **all** desired connections, including previously failed choices. `--revision` guards the desired settings, not the import timestamp or process generation. Duplicate sockets and unavailable selections fail closed. `config generate` remains a single-node preview. `status` keeps the first sorted connection for CLI compatibility; `connections` shows desired and confirmed mappings. Automatic restoration and manual rollback affect the **entire** configuration, not the desired choices. Correct failed choices before applying again. `start` only uses confirmed state. One default subscription is supported; no web UI or automatic refresh yet.
 
 Private `ARGUS_WORKDIR` (0700, no symlinks, 0600 files):
 
@@ -85,3 +85,79 @@ python3 scripts/integration_loopback.py --argus build/linux-amd64/argus --xray b
 Optional: append `--legacy-argus /path/to/369f4d1/argus` to the integration command to adopt a running two-revision fixture, assert PID continuity, and test rollback. The suite also checks two concurrent listeners and failure of the second route.
 
 Packages in build/ contain static Linux binaries and upstream notices. The integration uses two isolated VLESS exits with distinct synthetic HTTPS responses, a local TLS trust root, real DNS datagrams, a closed upstream and the production CLI. It does not establish provider reachability or NanoPi compatibility. Test on a separate port, not on live infrastructure.
+
+## Runtime services (Linux alpha)
+
+Standalone mode is still the default for an unmarked root. `daemon` serializes CLI
+commands on `$ARGUS_WORKDIR/argus.sock`, holding the writer lock for its lifetime.
+`daemon --supervised` additionally requires initialization. The second service,
+`xray-service`, owns one foreground Xray and no application documents. Linux
+requires procfs, pidfd, openat2, Unix peer credentials and sealed memfd support.
+Both services run as **the same dedicated non-root UID**, not as a security
+boundary between each other. Use a private, trusted, absolute root with no symlinks.
+
+For a **fresh** lab root, use the same environment in three terminals as that UID:
+
+```sh
+export ARGUS_WORKDIR="$HOME/argus-lab"
+export ARGUS_XRAY="$PWD/xray"
+# First terminal (initialize once, then stay in foreground):
+./argus service-init
+./argus xray-service
+# Second terminal:
+./argus daemon --supervised
+# Third terminal: normal CLI commands; no socket flag needed.
+./argus status
+```
+
+`service-init` marks `.supervised` permanently. Before converting any existing
+root, back it up privately and stop the standalone runtime with its own CLI.
+Do not switch roots, delete the marker, run old binaries or mix writers.
+With no confirmed file the supervisor stays idle until an explicit apply.
+Otherwise each supervisor boot loads `runtime/active.json` **only**, without
+provider access, metadata or online health checks. `stop` does not erase it;
+use service disablement to keep it down across boots. An unexpected confirmed
+child exit fails the supervisor for bounded procd respawn.
+
+Both sockets are 0600. Use the same UID for normal operations. Root may call
+the manager at an explicitly trusted service root. The CLI reads subscription
+inputs locally. Neither service accepts a shell, executable or arbitrary file
+path via RPC. Configure check targets in the manager environment. The manager
+uses `runtime/xray.sock` for status, sync after redo, stop, stage, launch and
+confirmation. Xray receives a sealed snapshot via `stdin:`. Losing the manager
+mid-switch stops the unconfirmed child and restores active if previously running.
+A completed redo can advance that file; manager startup and runtime commands
+reconcile a running child's digest with the recovered confirmed bytes.
+
+If a request loses its reply, inspect status before retrying. No automatic
+standalone retry. For emergency maintenance stop **only the manager**, then
+use `./argus --offline status` or `./argus --offline test` as the service UID.
+Offline uses the same exclusive lock and still needs xray-service for runtime
+operations. `config generate` and `config validate` are local-only maintenance
+commands. The data plane can survive a missing catalog even when the manager
+cannot open the store. Preserve the journal and backups for repair.
+
+### OpenWrt templates (not automatically installed)
+
+`openwrt/argus-xray` and `openwrt/argus` are rc.common scripts for procd.
+They expect a pre-existing non-login `argus:argus` account, root-owned binaries
+under `/usr/libexec/argus/`, and initialized `/opt/argus` owned by `argus:argus`
+(mode 0700). These are **template paths**, not an upgrade of a prototype install.
+Ensure the root is mounted and any explicit LAN address ready. Stage the two
+scripts as root-owned executable files in `/etc/init.d/` only during an approved
+cutover. Start the Xray service first, then the manager; stop in reverse order.
+Do not give either account sudo, global ubus access or firewall privileges.
+Test actual respawn, interface readiness, power recovery and service isolation
+on the target before routing clients. The scripts do not install packages,
+change routes or enable themselves.
+
+Local validation (from source after building):
+
+```sh
+sh scripts/check_procd.sh
+python3 scripts/integration_loopback.py --services \
+  --argus build/linux-amd64/argus --xray build/linux-amd64/xray
+```
+
+The shell check inspects the declarations with a test harness, not a live
+procd. The Linux integration uses real processes, HTTPS and UDP on loopback.

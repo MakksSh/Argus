@@ -27,9 +27,12 @@ import (
 type catalog = core.Catalog
 
 func main() {
+	syscall.Umask(0077)
 	subscription.SilenceCoreLogs()
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "help") {
-		fmt.Println(`argus subscription import --file PATH | subscription fetch --url-file PRIVATE_FILE
+		fmt.Println(`argus service-init | xray-service | daemon [--supervised]
+argus [--offline] COMMAND  (auto-connect to private argus.sock; config commands offline)
+argus subscription import --file PATH | subscription fetch --url-file PRIVATE_FILE
 argus nodes list                         ID protocol network security name
 argus config generate --node ID --out NEW_FILE [--listen 127.0.0.1 --port 2081 --udp-address 127.0.0.1]
 argus config validate --file FILE [--xray PATH]
@@ -59,58 +62,55 @@ func run(args []string) error {
 		}
 		workdir = filepath.Join(home, ".local", "state", "argus")
 	}
-	dir, e := storage.LockRoot(workdir)
-	if e != nil {
-		return e
+	return route(workdir, args)
+}
+
+func dispatch(workdir string, req request, out, diag io.Writer) error {
+	args := req.Args
+	if len(args) == 0 {
+		return errors.New("empty command")
 	}
-	defer dir.Close()
 	switch args[0] {
 	case "connections":
 		if len(args) != 1 {
 			return errors.New("usage: argus connections")
 		}
-		return connections(workdir)
+		return connections(workdir, out)
 	case "apply", "select", "start", "stop", "restart", "rollback", "status", "test":
-		return engine.Command(workdir, args)
+		return engine.Command(workdir, args, out)
 	case "subscription":
-		if len(args) < 2 || (args[1] != "import" && args[1] != "fetch") {
-			return errors.New("usage: argus subscription import --file PATH | --url-file PATH")
+		if len(args) != 2 {
+			return errors.New("invalid subscription request")
 		}
-		if args[1] == "fetch" && (len(args) != 4 || args[2] != "--url-file") {
-			return errors.New("fetch requires --url-file PATH")
-		}
-		return importSubscription(workdir, args[2:])
+		return importSubscription(workdir, req, out, diag)
 	case "nodes":
 		if len(args) != 2 || args[1] != "list" {
 			return errors.New("usage: argus nodes list")
 		}
-		return listNodes(workdir)
-	case "config":
-		if len(args) < 2 {
-			return errors.New("usage: argus config generate|validate")
-		}
-		if args[1] == "generate" {
-			return generateConfig(workdir, args[2:])
-		}
-		if args[1] == "validate" {
-			return validateConfig(args[2:])
-		}
-		return errors.New("usage: argus config generate|validate")
+		return listNodes(workdir, out)
 	default:
 		return errors.New("usage: argus subscription import|fetch, nodes list, config generate|validate, apply --node ID, start|stop|restart|rollback|status|test")
 	}
 }
 
-func importSubscription(workdir string, args []string) error {
+func prepare(args []string) (request, error) {
+	if len(args) == 0 || args[0] != "subscription" {
+		return request{Args: args}, nil
+	}
+	if len(args) != 4 || args[1] != "import" && args[1] != "fetch" || args[1] == "fetch" && args[2] != "--url-file" {
+		return request{}, errors.New("usage: subscription import --file PATH | subscription fetch --url-file PRIVATE_FILE")
+	}
+	action := args[:2]
+	args = args[2:]
 	flags := flag.NewFlagSet("subscription import", flag.ContinueOnError)
 	filePath := flags.String("file", "", "local subscription text or base64 file")
 	urlFile := flags.String("url-file", "", "0600 file containing an HTTPS subscription URL")
 	flags.SetOutput(io.Discard)
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return errors.New("invalid arguments; see argus --help")
+		return request{}, errors.New("invalid arguments; see argus --help")
 	}
 	if (*filePath == "") == (*urlFile == "") {
-		return errors.New("provide exactly one of --file and --url-file")
+		return request{}, errors.New("provide exactly one of --file and --url-file")
 	}
 	var input []byte
 	var providerURL string
@@ -118,30 +118,55 @@ func importSubscription(workdir string, args []string) error {
 	if *filePath != "" {
 		f, e := os.Open(*filePath)
 		if e != nil {
-			return errors.New("cannot open subscription")
+			return request{}, errors.New("cannot open subscription")
 		}
 		defer f.Close()
 		input, err = io.ReadAll(io.LimitReader(f, (4<<20)+1))
 		if len(input) > 4<<20 {
-			return errors.New("subscription exceeds 4 MiB")
+			return request{}, errors.New("subscription exceeds 4 MiB")
 		}
 	} else {
 		fd, e := syscall.Open(*urlFile, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 		if e != nil {
-			return errors.New("cannot open URL file")
+			return request{}, errors.New("cannot open URL file")
 		}
 		f := os.NewFile(uintptr(fd), "subscription URL")
 		defer f.Close()
 		info, e := f.Stat()
 		if e != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-			return errors.New("URL source must be your private regular file (0600)")
+			return request{}, errors.New("URL source must be your private regular file (0600)")
 		}
 		rawURL, e := io.ReadAll(io.LimitReader(f, 8193))
 		if e != nil || len(rawURL) > 8192 {
-			return errors.New("invalid URL file")
+			return request{}, errors.New("invalid URL file")
 		}
 		providerURL = strings.TrimSpace(string(rawURL))
+		if providerURL == "" {
+			return request{}, errors.New("invalid URL file")
+		}
+		action = []string{"subscription", "fetch"}
+	}
+	if err != nil {
+		return request{}, errors.New("subscription read failed")
+	}
+	return request{Args: action, Data: input, URL: providerURL}, nil
+}
+
+func importSubscription(workdir string, req request, out, diag io.Writer) error {
+	input, providerURL := req.Data, req.URL
+	var err error
+	switch req.Args[1] {
+	case "fetch":
+		if len(input) != 0 || providerURL == "" || len(providerURL) > 8192 {
+			return errors.New("invalid fetch input")
+		}
 		input, err = fetchSubscription(providerURL)
+	case "import":
+		if providerURL != "" || len(input) > 4<<20 {
+			return errors.New("invalid subscription payload")
+		}
+	default:
+		return errors.New("unknown subscription operation")
 	}
 	if err != nil {
 		return fmt.Errorf("read subscription source: %w", err)
@@ -152,12 +177,12 @@ func importSubscription(workdir string, args []string) error {
 	}
 	result, err := repo.Import(string(input), providerURL)
 	for _, issue := range result.Issues {
-		fmt.Fprintf(os.Stderr, "line %d: %s\n", issue.Line, issue.Reason)
+		fmt.Fprintf(diag, "line %d: %s\n", issue.Line, issue.Reason)
 	}
 	if err != nil {
 		return err
 	}
-	fmt.Printf("accepted=%d rejected=%d skipped=%d\n", result.Accepted, result.Rejected, result.Skipped)
+	fmt.Fprintf(out, "accepted=%d rejected=%d skipped=%d\n", result.Accepted, result.Rejected, result.Skipped)
 	return nil
 }
 
@@ -258,13 +283,13 @@ func rejectPrivateTarget(host string) error {
 	return nil
 }
 
-func listNodes(workdir string) error {
+func listNodes(workdir string, out io.Writer) error {
 	items, err := readCatalog(workdir)
 	if err != nil {
 		return err
 	}
 	for _, node := range items.Nodes {
-		fmt.Printf("%s\t%s\t%s\t%s\t%q\n", node.ID, node.Protocol, node.Network, node.Security, node.Name)
+		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%q\n", node.ID, node.Protocol, node.Network, node.Security, node.Name)
 	}
 	return nil
 }
@@ -356,7 +381,7 @@ func readCatalog(workdir string) (catalog, error) {
 	return repo.Catalog()
 }
 
-func connections(dir string) error {
+func connections(dir string, out io.Writer) error {
 	repo, e := core.Open(dir)
 	if e != nil {
 		return e
@@ -369,12 +394,12 @@ func connections(dir string) error {
 	if e != nil {
 		return e
 	}
-	fmt.Printf("revision=%d generation=%d last_change=%s\n", cfg.Revision, s.Generation, s.LastChange)
+	fmt.Fprintf(out, "revision=%d generation=%d last_change=%s\n", cfg.Revision, s.Generation, s.LastChange)
 	for _, c := range cfg.Connections {
-		fmt.Printf("desired\t%s\t%s\t%s:%d\t%s\n", c.Name, c.Node, c.Listen, c.Port, c.Relay)
+		fmt.Fprintf(out, "desired\t%s\t%s\t%s:%d\t%s\n", c.Name, c.Node, c.Listen, c.Port, c.Relay)
 	}
 	for _, c := range s.Current.Routes() {
-		fmt.Printf("confirmed\t%s\t%s\t%s:%d\t%s\n", c.Name, c.Node, c.Listen, c.Port, c.Relay)
+		fmt.Fprintf(out, "confirmed\t%s\t%s\t%s:%d\t%s\n", c.Name, c.Node, c.Listen, c.Port, c.Relay)
 	}
 	return nil
 }

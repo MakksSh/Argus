@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/MakksSh/Argus/internal/core"
 	"github.com/MakksSh/Argus/internal/storage"
+	"github.com/MakksSh/Argus/internal/supervisor"
 )
 
 const (
@@ -39,6 +41,7 @@ type runtimeState = core.State
 type runtimePending = core.Pending
 
 type runtimeController struct {
+	session   *supervisor.Session
 	repo      *core.Repository
 	candidate []byte
 	uncertain bool
@@ -48,7 +51,7 @@ type runtimeController struct {
 	check     func(int, string) error
 }
 
-func execute(workdir, action string, options []string, validate func(string, string) error, check func(int, string) error) error {
+func execute(workdir, action string, options []string, validate func(string, string) error, check func(int, string) error, out io.Writer) error {
 	dir, err := filepath.Abs(workdir)
 
 	if err != nil {
@@ -58,8 +61,29 @@ func execute(workdir, action string, options []string, validate func(string, str
 	if err := r.load(); err != nil {
 		return err
 	}
+	managed, err := Managed(dir)
+	if err != nil {
+		return err
+	}
+	if managed {
+		if r.state.Process != nil {
+			return errors.New("standalone process lease in supervised workspace")
+		}
+		r.session, err = supervisor.Dial(dir)
+		if err != nil {
+			return errors.New("argus-xray unavailable; standalone fallback disabled")
+		}
+		defer func() {
+			if r.session != nil {
+				r.session.Close()
+			}
+		}()
+		if err = r.reconcile(action); err != nil {
+			return err
+		}
+	}
 	if action == "status" {
-		return r.status()
+		return r.status(out)
 	}
 	if action == "stop" {
 		return r.stop()
@@ -67,6 +91,18 @@ func execute(workdir, action string, options []string, validate func(string, str
 	if r.state.Pending != nil {
 		if err := r.recover(); err != nil {
 			return fmt.Errorf("recover interrupted runtime change: %w", err)
+		}
+		// Confirmation closes the recovery transaction; a new action needs
+		// its own disconnect/rollback boundary.
+		if r.session != nil {
+			r.session.Close()
+			r.session, err = supervisor.Dial(dir)
+			if err != nil {
+				return err
+			}
+			if err = r.reconcile(action); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -144,7 +180,7 @@ func (r *runtimeController) save(s runtimeState) error {
 	return nil
 }
 
-func (r *runtimeController) status() error {
+func (r *runtimeController) status(out io.Writer) error {
 	s := r.state
 	state, pid, node, port := "stopped", 0, "", 0
 	if s.Current != nil {
@@ -162,7 +198,7 @@ func (r *runtimeController) status() error {
 			state = "running"
 		}
 	}
-	_, err := fmt.Printf("state=%s\npid=%d\nnode=%s\nport=%d\n", state, pid, node, port)
+	_, err := fmt.Fprintf(out, "state=%s\npid=%d\nnode=%s\nport=%d\n", state, pid, node, port)
 	return err
 }
 
@@ -175,6 +211,18 @@ func (r *runtimeController) stop() error {
 		if err := r.save(s); err != nil {
 			return err
 		}
+	}
+	if r.session != nil {
+		_, _, e := r.session.Do("stop")
+		if e != nil {
+			return e
+		}
+		if r.state.Pending != nil {
+			s := r.state
+			s.Pending = nil
+			return r.save(s)
+		}
+		return nil
 	}
 	if err := r.discard(); err != nil {
 		return err
@@ -269,10 +317,7 @@ func (r *runtimeController) change(rev *runtimeRevision, wasRunning bool) error 
 	}
 	s.Pending = nil
 	s.LastChange = "confirmed"
-	if err := r.save(s); err != nil {
-		return err
-	}
-	return nil
+	return r.finish(s, true)
 }
 
 func (r *runtimeController) recover() error {
@@ -306,7 +351,7 @@ func (r *runtimeController) recover() error {
 	if restoreErr != nil {
 		s.LastChange = "restore_failed"
 	}
-	return errors.Join(restoreErr, r.save(s))
+	return errors.Join(restoreErr, r.finish(s, restoreErr == nil && r.state.Pending.Restore))
 }
 
 func runtimeCheckPort(port int, bind string) error {
@@ -323,6 +368,9 @@ func (r *runtimeController) launch(binary string, rev *runtimeRevision) error {
 		if e := runtimeCheckPort(c.Port, c.Listen); e != nil {
 			return e
 		}
+	}
+	if r.session != nil {
+		return r.launchManaged(binary, rev)
 	}
 	self, err := os.FindProcess(os.Getpid())
 	if err != nil {
@@ -406,6 +454,10 @@ func (r *runtimeController) configPath(p *runtimeLaunch) string {
 }
 
 func (r *runtimeController) livePID() (int, error) {
+	if r.session != nil {
+		pid, _, e := r.session.Do("status")
+		return pid, e
+	}
 	p, err := r.ownedProcess()
 	if err != nil || p == nil {
 		return 0, err
@@ -419,6 +471,10 @@ func (r *runtimeController) livePID() (int, error) {
 }
 
 func (r *runtimeController) discard() error {
+	if r.session != nil {
+		_, _, e := r.session.Do("stage")
+		return e
+	}
 	if r.state.Process == nil {
 		return nil
 	}

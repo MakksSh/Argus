@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 	"strconv"
 
 	"github.com/MakksSh/Argus/internal/core"
@@ -15,15 +16,19 @@ import (
 const runtimeListen = core.Loopback
 
 // The caller must hold the exclusive workdir lock for the entire command.
-func Command(workdir string, args []string) error {
+func Command(workdir string, args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "select" {
 		_, e := planCommand(workdir, args[1:], true)
 		return e
 	}
-	return runtimeDispatch(workdir, args, Validate, checkTraffic)
+	return dispatch(workdir, args, Validate, func(port int, relay string) error { return probe(out, port, relay) }, out)
 }
 
 func runtimeDispatch(workdir string, args []string, validate func(string, string) error, check func(int, string) error) error {
+	return dispatch(workdir, args, validate, check, os.Stdout)
+}
+
+func dispatch(workdir string, args []string, validate func(string, string) error, check func(int, string) error, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: argus apply|start|stop|restart|rollback|status|test")
 	}
@@ -37,7 +42,7 @@ func runtimeDispatch(workdir string, args []string, validate func(string, string
 		return errors.New("usage: argus apply|start|stop|restart|rollback|status|test")
 	}
 
-	return execute(workdir, args[0], args[1:], validate, check)
+	return execute(workdir, args[0], args[1:], validate, check, out)
 }
 
 func runtimeCandidate(workdir string, args []string) (*runtimeRevision, error) {

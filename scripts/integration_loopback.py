@@ -50,6 +50,11 @@ def stop(process: subprocess.Popen[bytes] | None) -> None:
 
 class IPHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if getattr(self.server, 'pause', False):
+            self.server.paused.set()
+            self.server.resume.wait(10)
+            self.close_connection = True
+            return
         data = self.server.identity.encode()
         self.send_response(200)
         self.send_header('Content-Length', str(len(data)))
@@ -75,7 +80,10 @@ def main():
     parser.add_argument('--argus', required=True)
     parser.add_argument('--xray', required=True)
     parser.add_argument('--legacy-argus', help='optional 369f4d1 binary for upgrade test')
+    parser.add_argument('--services', action='store_true')
     args = parser.parse_args()
+    if args.services and args.legacy_argus:
+        parser.error('test migration and supervised mode separately')
     binary = str(Path(args.argus).resolve())
     current = binary
     if args.legacy_argus:
@@ -137,10 +145,29 @@ def main():
                 raise RuntimeError(f'{args[0]} unexpected exit {result.returncode}: {result.stderr[:240]}')
             return result.stdout
 
+        state = root / 'state'
+        def service(*argv):
+            sock = state / ('argus.sock' if argv[0]=='daemon' else 'runtime/xray.sock')
+            old = sock.stat().st_ctime_ns if sock.exists() else None
+            proc = subprocess.Popen([binary,*argv],env=env,stdout=subprocess.DEVNULL)
+            stack.callback(stop,proc)
+            for _ in range(250):
+                assert proc.poll() is None, argv
+                if sock.is_socket() and sock.stat().st_ctime_ns!=old:
+                    return proc
+                time.sleep(.02)
+            raise RuntimeError('service socket not ready')
+
+        if args.services:
+            cli('service-init')
+            core = service('xray-service')
+            manager = service('daemon','--supervised')
+            cli('--offline','status',fail=True)
         cli('subscription','import','--file',source)
         a,b,bad = [line.split()[0] for line in cli('nodes','list').splitlines()]
         socks = str(free_port(socket.SOCK_STREAM))
-        stack.callback(cli,'stop')
+        if not args.services:
+            stack.callback(cli,'stop')
 
         def apply(node, fail=False):
             return cli('apply','--node',node,'--port',socks,'--udp-address','127.0.0.2',fail=fail)
@@ -162,6 +189,39 @@ def main():
         assert status()['state']=='stopped'
         apply(a)
         pid = verify(a,1)
+        if args.services:
+            if int(Path(f'/proc/{pid}/stat').read_text().split()[3])!=core.pid:
+                cli('stop')
+                raise AssertionError('managed Xray not owned by xray-service')
+            stop(manager)
+            cli('status',fail=True)
+            assert 'udp=ok' in cli('--offline','test')
+            manager = service('daemon','--supervised')
+            assert verify(a,1)==pid
+            print('PASS: manager down, active traffic and child PID preserved')
+            # Hold B during actual HTTPS verification; SIGKILL must not leave
+            # B serving, even if nobody starts the manager again.
+            https.paused, https.resume = threading.Event(), threading.Event()
+            https.pause = True
+            with subprocess.Popen([binary,'apply','--node',b,'--port',socks,
+                                   '--udp-address','127.0.0.2'],env=env,
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as switch:
+                try:
+                    assert https.paused.wait(8)
+                    manager.kill()
+                    manager.wait(timeout=3)
+                    assert switch.wait(timeout=5) != 0
+                finally:
+                    https.pause = False
+                    https.resume.set()
+                    stop(switch)
+            wait_port(int(socks),core)
+            # A stale manager socket must not trigger standalone fallback.
+            cli('status',fail=True)
+            assert '192.0.2.1' in cli('--offline','test')
+            manager = service('daemon','--supervised')
+            pid = verify(a,1)
+            print('PASS: manager SIGKILL during B restores A before manager restart')
         apply(a)
         assert status()['pid']==pid
         apply(b)
@@ -206,6 +266,28 @@ def main():
         both()
         cli('rollback')
         verify(a,1)
+        if args.services:
+            stop(manager)
+            stop(core)
+            # Standalone boot: no manager, no usable metadata or catalog.
+            (state/'data').rename(state/'saved')
+            (state/'runtime/pending.json').write_bytes(b'invalid')
+            core = service('xray-service')
+            wait_port(int(socks),core)
+            with socket.create_connection((host,int(socks)),timeout=3) as sock:
+                sock.sendall(bytes.fromhex('050100'))
+                assert sock.recv(2,socket.MSG_WAITALL)==b'\x05\x00'
+                sock.sendall(bytes.fromhex('0501000309')+b'localhost'+bytes.fromhex('01bb'))
+                assert sock.recv(10,socket.MSG_WAITALL)[:2]==b'\x05\x00'
+                with ssl.create_default_context(cafile=str(cert)).wrap_socket(sock,server_hostname='localhost') as secure:
+                    secure.sendall(b'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n')
+                    assert secure.makefile('rb').read().endswith(b'192.0.2.1')
+            (state/'saved').rename(state/'data')
+            (state/'runtime/pending.json').unlink()
+            manager = service('daemon','--supervised')
+            verify(a,1)
+            cli('stop')
+            print('PASS: independent HTTPS boot from active.json without manager metadata')
         print('PASS: two listeners, one process, rejected second route restores both')
         print('PASS: first failure, no-op PID, A/B switch, rollback, automatic restore, restart, stop/start')
 

@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=96
+STOP=10
+
+start_service() {
+    procd_open_instance main
+    procd_set_param command /usr/libexec/argus/argus daemon --supervised
+    procd_set_param env ARGUS_WORKDIR=/opt/argus ARGUS_XRAY=/usr/libexec/argus/xray
+    procd_set_param user argus
+    procd_set_param group argus
+    procd_set_param respawn 3600 5 5
+    procd_set_param term_timeout 20
+    procd_close_instance
+}

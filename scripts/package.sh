@@ -82,9 +82,11 @@ if [[ $target == package ]]; then
         install -m 0644 -- "$lib_dir/LICENSE" "$bundle/LICENSE.libxray"
         printf '\nUpstream source for the bundled build:\n\n- Xray-core: %s/tree/%s\n- libXray: https://github.com/XTLS/libXray/tree/%s\n' \
             "${xray_url%.git}" "$xray_commit" "$libxray_version" >> "$bundle/README.md"
+        install -d -m 0755 "$bundle/openwrt"
+        install -m 0755 openwrt/argus openwrt/argus-xray "$bundle/openwrt/"
         chmod 0755 -- "$bundle/argus" "$bundle/xray"
         (cd -- "$bundle" && sha256sum -- argus xray README.md README.xray-core.md README.libxray.md \
-            LICENSE.xray-core LICENSE.libxray > SHA256SUMS)
+            LICENSE.xray-core LICENSE.libxray openwrt/argus openwrt/argus-xray > SHA256SUMS)
         tar --sort=name --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner \
             -C "$stage" -cf - -- "$name" | gzip -n -9 > "$stage/$name.tar.gz"
         archives+=("$name.tar.gz")

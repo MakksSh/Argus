@@ -35,9 +35,10 @@ type probeFailure struct {
 	cause error
 }
 
-func (e *probeFailure) Error() string { return e.cause.Error() }
-func (e *probeFailure) Unwrap() error { return e.cause }
-func checkTraffic(port int, relay string) error {
+func (e *probeFailure) Error() string           { return e.cause.Error() }
+func (e *probeFailure) Unwrap() error           { return e.cause }
+func checkTraffic(port int, relay string) error { return probe(os.Stdout, port, relay) }
+func probe(out io.Writer, port int, relay string) error {
 	start := time.Now()
 	ctx, cancel := context.WithDeadline(context.Background(), start.Add(probeTimeout))
 	defer cancel()
@@ -65,7 +66,7 @@ func checkTraffic(port int, relay string) error {
 	if err != nil {
 		return &probeFailure{"UDP/DNS", err}
 	}
-	fmt.Printf("ip=%s latency=%s tcp/https=ok udp=ok relay=%s relay_status=ok\n", ip, time.Since(start).Round(time.Millisecond), bound)
+	fmt.Fprintf(out, "ip=%s latency=%s tcp/https=ok udp=ok relay=%s relay_status=ok\n", ip, time.Since(start).Round(time.Millisecond), bound)
 	return nil
 }
 

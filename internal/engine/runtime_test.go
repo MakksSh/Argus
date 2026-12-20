@@ -27,6 +27,12 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 6 && os.Args[1] == "run" && os.Args[3] == "stdin:" {
+		if runtimeFakeXray("/proc/self/fd/0") != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) == 4 && os.Args[1] == "run" && os.Args[2] == "-config" {
 		if err := runtimeFakeXray(os.Args[3]); err != nil {
 			os.Exit(1)
