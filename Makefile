@@ -3,9 +3,12 @@ GO ?= go
 XRAY_SRC ?=
 export GO XRAY_SRC
 
-.PHONY: package xray
+.PHONY: package xray ui
 
-package:
+ui:
+	cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run build
+
+package: ui
 	bash scripts/package.sh package
 
 # Build the pinned core alone, without loading the Argus module.

@@ -30,7 +30,8 @@ func main() {
 	syscall.Umask(0077)
 	subscription.SilenceCoreLogs()
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "help") {
-		fmt.Println(`argus service-init | xray-service | daemon [--supervised]
+		fmt.Println(`argus web-password < PRIVATE_FILE  (manager stopped; 12-72 UTF-8 bytes)
+argus service-init | xray-service | daemon [--supervised]
 argus [--offline] COMMAND  (auto-connect to private argus.sock; config commands offline)
 argus subscription import --file PATH | subscription fetch --url-file PRIVATE_FILE
 argus nodes list                         ID protocol network security name

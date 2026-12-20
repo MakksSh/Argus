@@ -40,7 +40,14 @@ type Secrets struct {
 	PasswordHash string            `json:"password_hash,omitempty"`
 }
 
+type Source struct {
+	IDs     []string `json:"ids"`
+	Updated string   `json:"updated"`
+	Summary Summary  `json:"summary"`
+}
+
 type Catalog struct {
+	Sources      map[string]Source   `json:"sources,omitempty"`
 	Subscription string              `json:"subscription"`
 	Nodes        []subscription.Node `json:"nodes"`
 	Missing      []subscription.Node `json:"missing,omitempty"`

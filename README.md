@@ -1,4 +1,4 @@
-# Argus CLI — Linux alpha
+# Argus — Linux alpha
 
 Named SOCKS5 listeners with explicit nodes, one shared Xray process and no direct fallback. Run as an ordinary user on Linux with procfs, pidfd support and system CA certificates. Use a trusted directory not writable by other users. The binaries do not install services or change the firewall. All local users can reach a no-auth loopback proxy.
 
@@ -52,7 +52,7 @@ read -r FIRST SECOND
 ./argus connections
 ```
 
-Names use 1–48 ASCII letters, digits, `_` or `-`. Without `--name` the slot is `default`. `select` changes only desired settings. `apply --node ...` selects and applies **all** desired connections, including previously failed choices. `--revision` guards the desired settings, not the import timestamp or process generation. Duplicate sockets and unavailable selections fail closed. `config generate` remains a single-node preview. `status` keeps the first sorted connection for CLI compatibility; `connections` shows desired and confirmed mappings. Automatic restoration and manual rollback affect the **entire** configuration, not the desired choices. Correct failed choices before applying again. `start` only uses confirmed state. One default subscription is supported; no web UI or automatic refresh yet.
+Names use 1–48 ASCII letters, digits, `_` or `-`. Without `--name` the slot is `default`. `select` changes only desired settings. `apply --node ...` selects and applies **all** desired connections, including previously failed choices. `--revision` guards the desired settings, not the import timestamp or process generation. Duplicate sockets and unavailable selections fail closed. `config generate` remains a single-node preview. `status` keeps the first sorted connection for CLI compatibility; `connections` shows desired and confirmed mappings. Automatic restoration and manual rollback affect the **entire** configuration, not the desired choices. Correct failed choices before applying again. `start` only uses confirmed state. The CLI imports into `default`. The web UI supports multiple named subscriptions and manual refresh; no scheduled refresh yet.
 
 Private `ARGUS_WORKDIR` (0700, no symlinks, 0600 files):
 
@@ -71,14 +71,17 @@ Private `ARGUS_WORKDIR` (0700, no symlinks, 0600 files):
 - libXray source tag: `v26.11.9`, commit `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`, Go module version `v1.261109.0`.
 - Xray-core source tag: `v26.11.9`, commit `676eaf66f8f05d4d558ee7a74b4736623d3feeb9`.
 
-Use Go 1.27.5, Git, Make, Bash, GNU tar/coreutils and gzip. Python 3 and OpenSSL are only needed for the loopback integration.
+Use Go 1.27.5, Node 26.12.1 and npm 12.2.2 (build host only), Git, Make, Bash, GNU tar/coreutils and gzip. Python 3 and OpenSSL are only needed for the loopback integration.
 
 ```sh
+make ui  # npm ci from web/package-lock.json, vue-tsc, Vite; required before go build/test
+(cd web && npm test)
 go mod download && go mod verify
 go test -count=1 ./... && go vet ./...
 go test -race ./...  # native, CGO + C compiler
 make package  # or XRAY_SRC=/path/to/pinned/Xray-core make package
 (cd build && sha256sum -c SHA256SUMS)
+python3 scripts/integration_web.py build/linux-amd64/argus
 python3 scripts/integration_loopback.py --argus build/linux-amd64/argus --xray build/linux-amd64/xray
 ```
 
@@ -161,3 +164,51 @@ python3 scripts/integration_loopback.py --services \
 
 The shell check inspects the declarations with a test harness, not a live
 procd. The Linux integration uses real processes, HTTPS and UDP on loopback.
+
+## Embedded admin panel and HTTP API
+
+Run as the non-root service account with the same `ARGUS_WORKDIR` as the
+manager. With the manager stopped, provision or replace the password **locally**.
+Use one UTF-8 line (12–72 bytes) from a 0600 file or a password manager pipe:
+
+```sh
+./argus web-password < /path/to/private-password-file
+./argus daemon  # use daemon --supervised for a service-init workspace
+```
+
+No default password. Without a hash the panel is disabled. A bcrypt hash (cost
+12) goes in `config/secrets.json`; changing it requires the exclusive writer
+lock. A restart revokes all in-memory sessions. `ARGUS_WEB=off` keeps only Unix
+control. Otherwise use `http://127.0.0.1:8090/` (override: `ARGUS_WEB` numeric
+loopback IP:port). For remote use, forward the same loopback address and port
+through SSH; use the exact numeric host, not a DNS alias. No network-wide HTTP
+listener, reverse proxy trust, TLS termination or port opening is configured.
+Use a trusted workstation/browser: cookies are not port-isolated. Do not share
+this host with untrusted local HTTP servers. Never share credentials in logs.
+
+The embedded Vue 3 app uses same-origin JSON under `/api/v1`. The static sign-in
+shell is public. POST `/login` with `password`, GET `/status` for a fresh `csrf`,
+`revision` and `generation`. The session cookie is HttpOnly and SameSite Strict,
+expires after eight hours, and is Secure on TLS. Mutations need JSON, exact
+Origin and `X-CSRF-Token` plus both numeric counters (logout only needs CSRF).
+Concurrent work may return 503; stale views return 409. Refresh before deciding
+whether to retry. HTTP operations use the daemon's writer lock, never an
+arbitrary executable or command supplied by the browser.
+
+- GET `/nodes`, `/subscriptions`, `/inbounds`, `/revisions` for projected data;
+  the last endpoint is a summary, not an audit history. Filtering is client-side.
+- PUT `/subscriptions/{id}` with `url` (HTTPS) or `text` (file content), POST
+  `/subscriptions/{id}/refresh` for remote sources, DELETE `/subscriptions/{id}`.
+  PUT replaces the source type; the legacy CLI file import keeps a saved URL.
+  Shared IDs survive removal of one provider. Removal cannot strand a desired,
+  confirmed or previous route. Partial refresh preserves missing references.
+- PUT `/routes/{name}` with `name,node,listen,relay,port`; DELETE the same path
+  to remove a desired entry. Empty configurations cannot be applied; once a
+  confirmed configuration exists, keep at least one desired route. Use stop
+  to pause traffic. Review changes before applying them to every listener.
+- POST `/runtime/{apply|rollback|test|start|stop|restart}`; POST `/logout`.
+  Check summaries are in memory. Refresh manually to see CLI activity.
+
+The package includes the Vue runtime license. Node, npm, source maps and build
+caches are not required on the device. Back up the entire private root before
+upgrading: older binaries do not understand multi-source membership fields.

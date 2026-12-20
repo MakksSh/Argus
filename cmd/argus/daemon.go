@@ -61,7 +61,7 @@ func route(root string, args []string) error {
 		defer cancel()
 		return supervisor.Serve(ctx, root, binary)
 	}
-	service := args[0] == "daemon" || args[0] == "service-init"
+	service := args[0] == "web-password" || args[0] == "daemon" || args[0] == "service-init"
 	if !offline && !service {
 		if _, e := os.Lstat(filepath.Join(root, socketName)); e == nil {
 			req, e := prepare(args)
@@ -79,6 +79,11 @@ func route(root string, args []string) error {
 	}
 	defer dir.Close()
 	switch args[0] {
+	case "web-password":
+		if len(args) != 1 {
+			return errors.New("usage: argus web-password < private-file")
+		}
+		return webPassword(root)
 	case "service-init":
 		if len(args) != 1 || offline {
 			return errors.New("usage: argus service-init")
@@ -220,6 +225,12 @@ func serve(ctx context.Context, root string) error {
 	if e = os.Chmod(path, 0600); e != nil {
 		return e
 	}
+	panel := &panel{root: root}
+	closeWeb, e := panel.start(func() { ln.Close() })
+	if e != nil {
+		return e
+	}
+	defer closeWeb()
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
 	for {
@@ -230,11 +241,11 @@ func serve(ctx context.Context, root string) error {
 			}
 			return e
 		}
-		handle(c, root)
+		handle(c, panel)
 	}
 }
 
-func handle(c *net.UnixConn, root string) {
+func handle(c *net.UnixConn, p *panel) {
 	defer c.Close()
 	uid, e := peer(c)
 	if e != nil || uid != 0 && uid != uint32(os.Geteuid()) {
@@ -255,7 +266,11 @@ func handle(c *net.UnixConn, root string) {
 		res.Error = "invalid manager request"
 	} else {
 		var out, diag bytes.Buffer
-		if err := dispatch(root, req, &out, &diag); err != nil {
+		p.writer.Lock()
+		err := dispatch(p.root, req, &out, &diag)
+		p.record(req.Args[0], out.String(), err)
+		p.writer.Unlock()
+		if err != nil {
 			res.Error = err.Error()
 		}
 		res.Output, res.Diagnostic = out.String(), diag.String()
