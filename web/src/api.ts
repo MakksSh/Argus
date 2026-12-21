@@ -2,11 +2,15 @@ import { validName } from './model.ts';
 import type { Connection, Guard, Status } from './model.ts';
 
 export type RuntimeAction = 'apply' | 'rollback' | 'test' | 'start' | 'stop' | 'restart';
+type SourceInput =
+  | { text: string; url?: never; userAgent?: never }
+  | { text?: never; url: string; userAgent?: string }
+  | { text?: never; url?: never; userAgent: string };
 export type Mutation =
   | { kind: 'runtime'; action: RuntimeAction }
   | { kind: 'saveRoute'; route: Connection }
   | { kind: 'deleteRoute'; id: string }
-  | { kind: 'saveSource'; id: string; input: { url: string } | { text: string } }
+  | { kind: 'saveSource'; id: string; input: SourceInput }
   | { kind: 'refreshSource' | 'deleteSource'; id: string }
   | { kind: 'logout' };
 export interface RequestPlan { url: string; init: RequestInit }
@@ -28,7 +32,8 @@ export function mutationRequest(guard: Guard, csrf: string, command: Mutation): 
     case 'deleteRoute': path = `/routes/${segment(command.id)}`; method = 'DELETE'; break;
     case 'saveSource':
       path = `/subscriptions/${segment(command.id)}`; method = 'PUT';
-      payload = 'url' in command.input ? { url: command.input.url } : { text: command.input.text };
+      payload = command.input.text !== undefined ? { text: command.input.text } :
+        { url: command.input.url, userAgent: command.input.userAgent };
       break;
     case 'refreshSource': path = `/subscriptions/${segment(command.id)}/refresh`; break;
     case 'deleteSource': path = `/subscriptions/${segment(command.id)}`; method = 'DELETE'; break;
@@ -80,5 +85,5 @@ export async function login(password: string): Promise<void> {
 
 export async function mutate(guard: Guard, csrf: string, command: Mutation): Promise<void> {
   const { url, init } = mutationRequest(guard, csrf, command);
-  await send(url, init, command.kind === 'saveSource' ? ('url' in command.input ? command.input.url : command.input.text) : '');
+  await send(url, init, command.kind === 'saveSource' ? command.input.url ?? command.input.text ?? '' : '');
 }

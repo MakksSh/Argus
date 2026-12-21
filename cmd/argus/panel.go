@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -52,6 +51,7 @@ type session struct {
 type panel struct {
 	root, host, hash string
 	assets           http.Handler
+	fetch            subscriptionFetcher
 	writer           sync.Mutex // shared by HTTP and Unix transport for the entire operation
 	auth             sync.Mutex
 	sessions         map[string]session
@@ -86,15 +86,18 @@ func (p *panel) start(onFailure func()) (func(), error) {
 		}
 		addr = cfg.WebListen
 	}
-	ap, e := netip.ParseAddrPort(addr)
-	if e != nil || !ap.Addr().IsLoopback() || ap.Port() == 0 {
-		return nil, errors.New("ARGUS_WEB requires a loopback IP and port")
+	ap, e := core.WebAddress(addr)
+	if e != nil {
+		return nil, e
 	}
 	ln, e := net.Listen("tcp", ap.String())
 	if e != nil {
 		return nil, e
 	}
 	p.host = ln.Addr().String()
+	if ap.Port() == 80 {
+		p.host = strings.TrimSuffix(p.host, ":80")
+	}
 	p.hash = secrets.PasswordHash
 	p.assets = web.Assets()
 	p.sessions = make(map[string]session)

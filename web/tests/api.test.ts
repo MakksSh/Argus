@@ -29,6 +29,23 @@ test('subscription secrets only appear in the request body', () => {
   assert.equal(safeMessage('Ревизия устарела'), 'Ревизия устарела');
 });
 
+test('HTTPS source can be created with a User-Agent and edited without resending the URL', () => {
+  const secret = 'https://example.invalid/path?secret=hidden';
+  const command = { kind: 'saveSource', id: 'one' } as const;
+  const cases = [
+    [{ url: secret, userAgent: 'Client/7' }, { url: secret, userAgent: 'Client/7' }],
+    [{ userAgent: 'Other/8' }, { userAgent: 'Other/8' }],
+    [{ userAgent: '' }, { userAgent: '' }],
+    [{ text: 'file contents' }, { text: 'file contents' }],
+  ] as const;
+  for (const [input, expected] of cases) {
+    const { url, init } = mutationRequest(guard, csrf, { ...command, input });
+    assert.equal(url, '/api/v1/subscriptions/one');
+    assert.equal(init.method, 'PUT');
+    assert.deepEqual(JSON.parse(String(init.body)), { ...expected, ...guard });
+  }
+});
+
 test('runtime, logout and deletions all carry both counters', () => {
   for (const [command, path, method] of [
     [{ kind: 'runtime', action: 'rollback' }, '/api/v1/runtime/rollback', 'POST'],

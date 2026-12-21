@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import http.server
+import secrets
 import json
 import os
 import socket
@@ -160,6 +162,10 @@ def main():
 
         if args.services:
             cli('service-init')
+            ui_host = f'127.0.0.1:{free_port(socket.SOCK_STREAM)}'
+            cli('web-listen', ui_host)
+            password = secrets.token_hex(18)
+            subprocess.run([binary, 'web-password'], input=password.encode(), env=env, check=True)
             core = service('xray-service')
             manager = service('daemon','--supervised')
             cli('--offline','status',fail=True)
@@ -239,7 +245,38 @@ def main():
         apply(bad,fail=True)
         verify(a,1)
         cli('restart')
-        cli('stop')
+        if args.services:
+            headers = {'Origin': 'http://'+ui_host, 'Content-Type': 'application/json'}
+            def api(method, path, body=None, code=200):
+                conn = http.client.HTTPConnection(ui_host, timeout=15)
+                conn.request(method, '/api/v1/'+path, json.dumps(body) if body else None, headers)
+                response = conn.getresponse()
+                data = json.loads(response.read())
+                conn.close()
+                assert response.status == code, (path, response.status)
+                if path == 'login':
+                    headers['Cookie'] = response.getheader('Set-Cookie').split(';')[0]
+                return data
+            api('POST', 'login', {'password': password})
+            def settings():
+                view = api('GET','status')
+                headers['X-CSRF-Token'] = view['csrf']
+                return view, {k:view[k] for k in ('revision','generation')}
+            view, guard = settings()
+            route = view['desired'][0]
+            path = 'routes/' + route['name']
+            api('DELETE', path, guard, 409)
+            api('POST', 'runtime/stop', guard)
+            view, guard = settings()
+            assert view['state']=='stopped'
+            api('DELETE', path, guard)
+            view, guard = settings()
+            assert not view['desired'] and len(view['confirmed'])==1
+            api('PUT', path, guard | route)
+            assert settings()[0]['desired']==[route]
+            print('PASS: saved panel address, live delete denied, stopped delete and recreate')
+        else:
+            cli('stop')
         assert status()['state']=='stopped'
         cli('start')
         verify(a,1)

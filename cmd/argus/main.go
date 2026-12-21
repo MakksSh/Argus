@@ -30,7 +30,8 @@ func main() {
 	syscall.Umask(0077)
 	subscription.SilenceCoreLogs()
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "help") {
-		fmt.Println(`argus web-password < PRIVATE_FILE  (manager stopped; 12-72 UTF-8 bytes)
+		fmt.Println(`argus web-listen IP:PORT (manager stopped)
+argus web-password < PRIVATE_FILE  (manager stopped; 12-72 UTF-8 bytes)
 argus service-init | xray-service | daemon [--supervised]
 argus [--offline] COMMAND  (auto-connect to private argus.sock; config commands offline)
 argus subscription import --file PATH | subscription fetch --url-file PRIVATE_FILE
@@ -83,7 +84,7 @@ func dispatch(workdir string, req request, out, diag io.Writer) error {
 		if len(args) != 2 {
 			return errors.New("invalid subscription request")
 		}
-		return importSubscription(workdir, req, out, diag)
+		return importSubscription(workdir, req, out, diag, fetchSubscription)
 	case "nodes":
 		if len(args) != 2 || args[1] != "list" {
 			return errors.New("usage: argus nodes list")
@@ -153,15 +154,16 @@ func prepare(args []string) (request, error) {
 	return request{Args: action, Data: input, URL: providerURL}, nil
 }
 
-func importSubscription(workdir string, req request, out, diag io.Writer) error {
+type subscriptionFetcher func(rawURL, userAgent string) ([]byte, error)
+
+func importSubscription(workdir string, req request, out, diag io.Writer, fetch subscriptionFetcher) error {
 	input, providerURL := req.Data, req.URL
-	var err error
 	switch req.Args[1] {
 	case "fetch":
 		if len(input) != 0 || providerURL == "" || len(providerURL) > 8192 {
 			return errors.New("invalid fetch input")
 		}
-		input, err = fetchSubscription(providerURL)
+
 	case "import":
 		if providerURL != "" || len(input) > 4<<20 {
 			return errors.New("invalid subscription payload")
@@ -169,12 +171,19 @@ func importSubscription(workdir string, req request, out, diag io.Writer) error 
 	default:
 		return errors.New("unknown subscription operation")
 	}
-	if err != nil {
-		return fmt.Errorf("read subscription source: %w", err)
-	}
 	repo, e := core.Open(workdir)
 	if e != nil {
 		return e
+	}
+	if req.Args[1] == "fetch" {
+		secrets, err := repo.Secrets()
+		if err != nil {
+			return err
+		}
+		input, err = fetch(providerURL, secrets.UserAgentForURL(core.Default, providerURL))
+		if err != nil {
+			return fmt.Errorf("read subscription source: %w", err)
+		}
 	}
 	result, err := repo.Import(string(input), providerURL)
 	for _, issue := range result.Issues {
@@ -187,7 +196,7 @@ func importSubscription(workdir string, req request, out, diag io.Writer) error 
 	return nil
 }
 
-func fetchSubscription(rawURL string) ([]byte, error) {
+func fetchSubscription(rawURL, userAgent string) ([]byte, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
 		return nil, errors.New("subscription URL must be HTTPS with a valid host and no userinfo")
@@ -215,11 +224,19 @@ func fetchSubscription(rawURL string) ([]byte, error) {
 		},
 	}
 	client := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	request, err := http.NewRequest(http.MethodGet, parsed.String(), nil)
+	return downloadSubscription(client, parsed.String(), userAgent)
+}
+
+func downloadSubscription(client *http.Client, rawURL, userAgent string) ([]byte, error) {
+	userAgent, err := subscription.NormalizeUserAgent(userAgent)
+	if err != nil {
+		return nil, err
+	}
+	request, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, errors.New("invalid subscription request")
 	}
-	request.Header.Set("User-Agent", "Argus")
+	request.Header.Set("User-Agent", userAgent)
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, errors.New("subscription request failed")

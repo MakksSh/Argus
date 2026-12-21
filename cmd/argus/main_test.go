@@ -15,7 +15,7 @@ func TestRejectPrivateAndSpecialSubscriptionTargets(t *testing.T) {
 func TestRejectSubscriptionURLWithNonHTTPSOrUserinfo(t *testing.T) {
 	for _, rawURL := range []string{"http://example.com/sub", "https://user@example.com/sub", "https:///sub"} {
 		t.Run(rawURL, func(t *testing.T) {
-			if _, err := fetchSubscription(rawURL); err == nil {
+			if _, err := fetchSubscription(rawURL, ""); err == nil {
 				t.Fatalf("fetchSubscription(%q) unexpectedly succeeded", rawURL)
 			}
 		})

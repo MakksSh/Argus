@@ -124,6 +124,20 @@ func (r *Repository) State() (State, error) {
 	return s, nil
 }
 
+func (r *Repository) SetWebListen(raw string) error {
+	ap, e := WebAddress(raw)
+	if e != nil {
+		return e
+	}
+	cfg, e := r.Settings()
+	if e != nil {
+		return e
+	}
+	cfg.WebListen = ap.String()
+	cfg.Revision++
+	return r.write(map[string][]byte{}, map[string]any{settingsPath: cfg})
+}
+
 func (r *Repository) Settings() (Settings, error) {
 	var v Settings
 	if e := r.read(settingsPath, &v); e != nil {

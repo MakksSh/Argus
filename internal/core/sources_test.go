@@ -31,12 +31,12 @@ func TestSourceOwnership(t *testing.T) {
 	must(e)
 	_, e = r.Import(b, "")
 	must(e)
-	_, e = r.UpdateSource("other", b, "", false)
+	_, e = r.UpdateSource("other", b, "", "", false)
 	must(e)
-	if _, e = r.UpdateSource("other", "", "", true); e != nil {
+	if _, e = r.UpdateSource("other", "", "", "", true); e != nil {
 		t.Error("unrelated source blocked", e)
 	}
-	if e = r.RemoveRoute("west"); e == nil {
+	if e = r.RemoveRoute("west", false); e == nil {
 		t.Error("accepted impossible empty apply")
 	}
 }

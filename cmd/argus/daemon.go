@@ -61,7 +61,7 @@ func route(root string, args []string) error {
 		defer cancel()
 		return supervisor.Serve(ctx, root, binary)
 	}
-	service := args[0] == "web-password" || args[0] == "daemon" || args[0] == "service-init"
+	service := args[0] == "web-listen" || args[0] == "web-password" || args[0] == "daemon" || args[0] == "service-init"
 	if !offline && !service {
 		if _, e := os.Lstat(filepath.Join(root, socketName)); e == nil {
 			req, e := prepare(args)
@@ -79,6 +79,18 @@ func route(root string, args []string) error {
 	}
 	defer dir.Close()
 	switch args[0] {
+	case "web-listen":
+		if len(args) != 2 {
+			return errors.New("usage: argus web-listen IP:PORT")
+		}
+		if _, err := core.WebAddress(args[1]); err != nil {
+			return err
+		}
+		repo, err := core.Open(root)
+		if err != nil {
+			return err
+		}
+		return repo.SetWebListen(args[1])
 	case "web-password":
 		if len(args) != 1 {
 			return errors.New("usage: argus web-password < private-file")
@@ -225,7 +237,7 @@ func serve(ctx context.Context, root string) error {
 	if e = os.Chmod(path, 0600); e != nil {
 		return e
 	}
-	panel := &panel{root: root}
+	panel := &panel{root: root, fetch: fetchSubscription}
 	closeWeb, e := panel.start(func() { ln.Close() })
 	if e != nil {
 		return e

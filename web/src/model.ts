@@ -1,6 +1,11 @@
 export interface Connection { name: string; node: string; listen: string; relay: string; port: number }
 export interface Node { id: string; name: string; protocol: string; network: string; security: string; sources: string[]; missing: boolean }
-export interface Source { id: string; remote: boolean; updated: string; accepted: number; rejected: number; skipped: number; result: string }
+export interface Source { id: string; remote: boolean; userAgent?: string; updated: string; accepted: number; rejected: number; skipped: number; result: string }
+export const defaultUserAgent = 'Argus';
+export const maxUserAgentLength = 256;
+export function validUserAgent(value: string): boolean {
+  return value.length <= maxUserAgentLength && !/[^\x20-\x7e]/.test(value);
+}
 export interface Guard { revision: number; generation: number }
 export interface Status extends Guard {
   csrf: string; state: string; pid: number; version: string; binary: string;

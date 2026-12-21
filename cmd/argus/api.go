@@ -22,8 +22,9 @@ type change struct {
 	Revision   *uint64 `json:"revision"`
 	Generation *uint64 `json:"generation"`
 	core.Connection
-	URL  string `json:"url"`
-	Text string `json:"text"`
+	URL       string  `json:"url"`
+	Text      string  `json:"text"`
+	UserAgent *string `json:"userAgent"`
 }
 
 var resourceID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,48}$`)
@@ -78,32 +79,54 @@ func (p *panel) operation(w http.ResponseWriter, method, path, csrf string, inpu
 	case parts[0] == "routes" && len(parts) == 2 && method == "PUT" && input.Name == id:
 		e = repo.Select(input.Connection, input.Revision)
 	case parts[0] == "routes" && len(parts) == 2 && method == "DELETE":
-		e = repo.RemoveRoute(id)
+		// A confirmed snapshot outlives stop. Verify live status under the
+		// writer lock, never trust the browser's last observation.
+		stopped := false
+		if len(cfg.Connections) == 1 && state.Current != nil && state.Pending == nil {
+			live, pid := p.liveStatus()
+			stopped = live == "stopped" && pid == 0
+		}
+		e = repo.RemoveRoute(id, stopped)
 	case parts[0] == "subscriptions" && len(parts) == 2 && method == "DELETE":
-		_, e = repo.UpdateSource(id, "", "", true)
+		_, e = repo.UpdateSource(id, "", "", "", true)
 	case parts[0] == "subscriptions" && (len(parts) == 2 && method == "PUT" || len(parts) == 3 && parts[2] == "refresh" && method == "POST"):
-		if method == "POST" {
+		var userAgent string
+		if method == "PUT" && input.UserAgent != nil {
+			userAgent, e = subscription.NormalizeUserAgent(*input.UserAgent)
+			if e != nil || input.Text != "" {
+				problem(w, 400, "User-Agent: только для HTTPS, до 256 печатных символов ASCII")
+				return
+			}
+			if input.URL == "" {
+				e = repo.SetSourceUserAgent(id, userAgent)
+				break
+			}
+		}
+		if method == "POST" || input.URL != "" && userAgent == "" {
 			secrets, err := repo.Secrets()
 			if err != nil {
 				problem(w, 500, "Источник недоступен")
 				return
 			}
-			input.URL = secrets.URLs[id]
-			input.Text = ""
+			if method == "POST" {
+				input.URL = secrets.URLs[id]
+				input.Text = ""
+			}
+			userAgent = secrets.UserAgentForURL(id, input.URL)
 		}
 		if (input.URL == "") == (input.Text == "") || len(input.URL) > 8192 || len(input.Text) > 4<<20 {
 			problem(w, 400, "Нужна HTTPS-подписка или файл до 4 МиБ")
 			return
 		}
 		if input.URL != "" {
-			b, err := fetchSubscription(input.URL)
+			b, err := p.fetch(input.URL, userAgent)
 			if err != nil {
 				problem(w, 502, "Подписка недоступна. Проверьте HTTPS-адрес. Каталог сохранён.")
 				return
 			}
 			input.Text = string(b)
 		}
-		_, e = repo.UpdateSource(id, input.Text, input.URL, false)
+		_, e = repo.UpdateSource(id, input.Text, input.URL, userAgent, false)
 	case parts[0] == "runtime" && len(parts) == 2 && method == "POST" && slices.Contains([]string{"apply", "test", "rollback", "start", "stop", "restart"}, id):
 		args := []string{id}
 		if id == "apply" {
@@ -134,6 +157,29 @@ func (p *panel) operation(w http.ResponseWriter, method, path, csrf string, inpu
 	default:
 		respond(w, 200, struct{}{})
 	}
+}
+
+func (p *panel) liveStatus() (string, int) {
+	var out bytes.Buffer
+	if engine.Command(p.root, []string{"status"}, &out) == nil {
+		status := "unavailable"
+		pid := -1
+		for _, line := range strings.Split(out.String(), "\n") {
+			k, v, _ := strings.Cut(line, "=")
+			switch k {
+			case "state":
+				status = v
+			case "pid":
+				if n, e := strconv.Atoi(v); e == nil {
+					pid = n
+				}
+			}
+		}
+		if pid >= 0 {
+			return status, pid
+		}
+	}
+	return "unavailable", 0
 }
 
 func runtimeMessage(e error) string {
@@ -186,7 +232,11 @@ func (p *panel) view(w http.ResponseWriter, path, csrf string, r *core.Repositor
 		for _, node := range v.IDs {
 			members[node] = append(members[node], id)
 		}
-		sources = append(sources, map[string]any{"id": id, "remote": sec.URLs[id] != "", "updated": v.Updated, "accepted": v.Summary.Accepted, "rejected": v.Summary.Rejected, "skipped": v.Summary.Skipped, "result": v.Summary.Result})
+		item := map[string]any{"id": id, "remote": sec.URLs[id] != "", "updated": v.Updated, "accepted": v.Summary.Accepted, "rejected": v.Summary.Rejected, "skipped": v.Summary.Skipped, "result": v.Summary.Result}
+		if sec.URLs[id] != "" {
+			item["userAgent"] = sec.UserAgent(id)
+		}
+		sources = append(sources, item)
 	}
 	nodes := []any{}
 	add := func(n subscription.Node, missing bool) {
@@ -212,19 +262,8 @@ func (p *panel) view(w http.ResponseWriter, path, csrf string, r *core.Repositor
 	case "revisions":
 		respond(w, 200, map[string]any{"revision": cfg.Revision, "generation": s.Generation, "lastChange": s.LastChange, "previous": s.Previous != nil})
 	case "status":
-		var out bytes.Buffer
-		status := "unavailable"
-		pid := 0
-		if engine.Command(p.root, []string{"status"}, &out) == nil {
-			for _, line := range strings.Split(out.String(), "\n") {
-				k, v, _ := strings.Cut(line, "=")
-				switch k {
-				case "state":
-					status = v
-				case "pid":
-					pid, _ = strconv.Atoi(v)
-				}
-			}
+		status, pid := p.liveStatus()
+		if status != "unavailable" {
 			s, e = r.State()
 			if e != nil {
 				problem(w, 500, "Не удалось обновить состояние")

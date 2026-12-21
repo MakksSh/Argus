@@ -38,6 +38,7 @@ type Settings struct {
 type Secrets struct {
 	URLs         map[string]string `json:"urls"`
 	PasswordHash string            `json:"password_hash,omitempty"`
+	UserAgents   map[string]string `json:"user_agents,omitempty"`
 }
 
 type Source struct {
@@ -110,6 +111,15 @@ var validName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,48}$`)
 func validID(s string, n int) bool {
 	_, e := hex.DecodeString(s)
 	return e == nil && len(s) == n && strings.ToLower(s) == s
+}
+
+func WebAddress(raw string) (netip.AddrPort, error) {
+	ap, e := netip.ParseAddrPort(raw)
+	ip := ap.Addr().Unmap()
+	if e != nil || ap.Port() == 0 || ap.Addr().Zone() != "" || !(ip.IsLoopback() || ip.IsPrivate()) {
+		return netip.AddrPort{}, errors.New("web requires a numeric loopback or private IP and a nonzero port")
+	}
+	return netip.AddrPortFrom(ip, ap.Port()), nil
 }
 
 func validRoutes(routes []Connection) bool {

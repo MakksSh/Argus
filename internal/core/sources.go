@@ -18,6 +18,58 @@ func (r *Repository) Secrets() (Secrets, error) {
 	return v, e
 }
 
+func (s Secrets) UserAgent(id string) string {
+	if value := s.UserAgents[id]; value != "" {
+		return value
+	}
+	return subscription.DefaultUserAgent
+}
+
+// Reusing a saved URL is a refresh; a different URL defaults to Argus when
+// the caller didn't explicitly set a User-Agent.
+func (s Secrets) UserAgentForURL(id, url string) string {
+	if url != "" && s.URLs[id] == url {
+		return s.UserAgent(id)
+	}
+	return subscription.DefaultUserAgent
+}
+
+func (s *Secrets) setUserAgent(id, value string) {
+	if value == subscription.DefaultUserAgent || value == "" {
+		delete(s.UserAgents, id)
+		return
+	}
+	if s.UserAgents == nil {
+		s.UserAgents = map[string]string{}
+	}
+	s.UserAgents[id] = value
+}
+
+// SetSourceUserAgent changes only the settings for the next HTTPS fetch.
+func (r *Repository) SetSourceUserAgent(id, value string) error {
+	value, err := subscription.NormalizeUserAgent(value)
+	if err != nil {
+		return err
+	}
+	if !validName.MatchString(id) {
+		return ErrSource
+	}
+	sec, err := r.Secrets()
+	if err != nil {
+		return err
+	}
+	if sec.URLs[id] == "" {
+		return ErrConflict
+	}
+	s, err := r.State()
+	if err != nil {
+		return err
+	}
+	sec.setUserAgent(id, value)
+	s.Generation++
+	return r.write(map[string][]byte{}, map[string]any{secretsPath: sec, statePath: s})
+}
+
 func (r *Repository) SetPasswordHash(hash string) error {
 	v, e := r.Secrets()
 	if e != nil {
@@ -27,7 +79,7 @@ func (r *Repository) SetPasswordHash(hash string) error {
 	return r.write(map[string][]byte{}, map[string]any{secretsPath: v})
 }
 
-func (r *Repository) RemoveRoute(name string) error {
+func (r *Repository) RemoveRoute(name string, stopped bool) error {
 	cfg, e := r.Settings()
 	if e != nil {
 		return e
@@ -36,7 +88,7 @@ func (r *Repository) RemoveRoute(name string) error {
 	if i < 0 {
 		return ErrConflict
 	}
-	if len(cfg.Connections) == 1 {
+	if len(cfg.Connections) == 1 && !stopped {
 		state, e := r.State()
 		if e != nil {
 			return e
@@ -70,20 +122,27 @@ func (c *Catalog) InitSources(last Summary) {
 func (r *Repository) Import(input, url string) (subscription.ImportResult, error) {
 	// Importing an offline snapshot through the legacy CLI does not unlink
 	// the saved provider. A web PUT explicitly replaces the source type.
+	sec, e := r.Secrets()
+	if e != nil {
+		return subscription.ImportResult{}, e
+	}
 	if url == "" {
-		sec, e := r.Secrets()
-		if e != nil {
-			return subscription.ImportResult{}, e
-		}
 		url = sec.URLs[Default]
 	}
-	return r.UpdateSource(Default, input, url, false)
+	return r.UpdateSource(Default, input, url, sec.UserAgentForURL(Default, url), false)
 }
 
-func (r *Repository) UpdateSource(id, input, url string, remove bool) (subscription.ImportResult, error) {
+func (r *Repository) UpdateSource(id, input, url, userAgent string, remove bool) (subscription.ImportResult, error) {
 	var result subscription.ImportResult
 	if !validName.MatchString(id) {
 		return result, ErrSource
+	}
+	if url != "" && !remove {
+		var err error
+		userAgent, err = subscription.NormalizeUserAgent(userAgent)
+		if err != nil {
+			return result, err
+		}
 	}
 	s, e := r.State()
 	if e != nil {
@@ -133,6 +192,9 @@ func (r *Repository) UpdateSource(id, input, url string, remove bool) (subscript
 			secret.URLs = map[string]string{}
 		}
 		secret.URLs[id] = url
+		secret.setUserAgent(id, userAgent)
+	} else {
+		delete(secret.UserAgents, id)
 	}
 	cfg.Subscriptions = cfg.Subscriptions[:0]
 	available := map[string]bool{}

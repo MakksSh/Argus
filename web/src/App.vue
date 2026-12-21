@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { ApiError, getStatus, login, mutate, safeMessage } from './api.ts';
 import type { Mutation, RuntimeAction } from './api.ts';
-import { compareConnections, portConflict, validName } from './model.ts';
+import { compareConnections, defaultUserAgent, maxUserAgentLength, portConflict, validName, validUserAgent } from './model.ts';
 import type { Connection, Guard, Node, Source, Status } from './model.ts';
 import Catalog from './Catalog.vue';
 import Icon from './Icon.vue';
@@ -47,7 +47,7 @@ const runtime: Record<RuntimeAction, { label: string; caption: string; success: 
 
 type Editor =
   | { kind: 'route'; guard: Guard; draft: Connection; edit: boolean; preset: string; target: string }
-  | { kind: 'source'; guard: Guard; id: string; edit: boolean; remote: boolean }
+  | { kind: 'source'; guard: Guard; id: string; edit: boolean; remote: boolean; hasSavedURL: boolean; userAgent: string }
   | { kind: 'confirm'; guard: Guard; title: string; caption: string; command: Mutation; success: string; danger: boolean };
 const editor = ref<Editor>();
 const blocked = computed(() => busy.value || stale.value);
@@ -155,20 +155,29 @@ function saveRoute() {
 }
 function openSource(source?: Source) {
   if (!status.value || blocked.value) return;
-  editor.value = { kind: 'source', guard: guardOf(status.value), id: source?.id ?? '', edit: !!source, remote: source?.remote ?? true };
+  editor.value = { kind: 'source', guard: guardOf(status.value), id: source?.id ?? '', edit: !!source,
+    remote: source?.remote ?? true, hasSavedURL: source?.remote ?? false, userAgent: source?.userAgent ?? defaultUserAgent };
 }
 async function saveSource() {
   const form = editor.value;
   if (form?.kind !== 'source' || blocked.value) return;
-  const { id, guard, edit, remote } = form;
+  const { id, guard, edit, remote, hasSavedURL, userAgent } = form;
   if (!validName(id)) { formError.value = 'Проверьте идентификатор.'; return; }
   if (!edit && status.value?.subscriptions.some(item => item.id === id)) { formError.value = 'Подписка с таким идентификатором уже существует.'; return; }
   if (remote) {
+    if (!validUserAgent(userAgent)) {
+      formError.value = `User-Agent: до ${maxUserAgentLength} печатных символов ASCII.`;
+      return;
+    }
     const field = sourceUrl.value;
     const url = field?.value.trim() ?? '';
     if (field) field.value = '';
+    if (!url && hasSavedURL) {
+      void run({ kind: 'saveSource', id, input: { userAgent } }, 'User-Agent сохранён для следующего обновления.', guard);
+      return;
+    }
     if (!url.startsWith('https://')) { formError.value = 'Укажите адрес подписки, начинающийся с https://.'; return; }
-    void run({ kind: 'saveSource', id, input: { url } }, 'Подписка сохранена. Проверьте результат импорта.', guard);
+    void run({ kind: 'saveSource', id, input: { url, userAgent } }, 'Подписка сохранена. Проверьте результат импорта.', guard);
     return;
   }
   const field = sourceFile.value;
@@ -196,7 +205,7 @@ function applyConfirmation() {
   if (form?.kind === 'confirm') void run(form.command, form.success, form.guard);
 }
 function removeRoute(id: string) {
-  confirm({ kind: 'deleteRoute', id }, `Удалить подключение «${id}»?`, 'Подключение исчезнет из желаемых настроек. Работающий порт не изменится до применения.', 'Подключение удалено из желаемых настроек.', true);
+  confirm({ kind: 'deleteRoute', id }, `Удалить подключение «${id}»?`, status.value?.state === 'stopped' ? 'Подключение исчезнет из настроек. Последняя подтверждённая конфигурация сохранится для запуска. Создайте новое подключение и нажмите «Применить».' : 'Подключение исчезнет из желаемых настроек. Работающий порт не изменится до применения.', 'Подключение удалено из желаемых настроек.', true);
 }
 function removeSource(id: string) {
   confirm({ kind: 'deleteSource', id }, `Удалить подписку «${id}»?`, 'Argus проверит, используется ли источник. Действующая конфигурация Xray не переключится.', 'Подписка удалена.', true);
@@ -262,7 +271,7 @@ function dateLabel(value: string) {
               <tr v-for="row in rows" :key="row.name"><td><div class="identity"><span class="tile"><Icon name="link"/></span><div><strong class="mono">{{ row.name }}</strong><small v-if="row.change !== 'same'" class="warning-text">{{ changeLabel[row.change] }}</small></div></div></td><td class="labelled"><span class="cell-label" aria-hidden="true">Подтверждено</span><RouteValue :route="row.confirmed" :node="nodeFor(row.confirmed)"/></td><td class="labelled"><span class="cell-label" aria-hidden="true">Желаемое</span><RouteValue :route="row.desired" :node="nodeFor(row.desired)"/></td><td class="table-actions"><button class="button small" type="button" :disabled="blocked" @click="openRoute(row.desired ?? row.confirmed)"><Icon name="edit"/>{{ row.desired ? 'Изменить' : 'Вернуть' }}</button></td></tr>
             </tbody></table></div>
             <div v-else class="empty"><span class="tile"><Icon name="link"/></span><strong>Подключений пока нет</strong><p>{{ availableNodes.length ? 'Добавьте именованное подключение и сохраните настройки.' : 'Добавьте подписку, чтобы выбрать сервер для первого подключения.' }}</p><button v-if="!availableNodes.length" class="button" type="button" @click="page = 'sources'">К подпискам<Icon name="arrow"/></button></div>
-            <div class="panel-foot"><div><strong>{{ pending.length ? 'Есть изменения для применения' : 'Нет ожидающих изменений' }}</strong><small>Сохранение настроек не меняет трафик. Применение и откат затрагивают все порты.</small></div><div class="actions"><button class="button" type="button" :disabled="blocked || !status.previous" @click="runtimeAction('rollback')"><Icon name="rollback"/>Откатить</button><button class="button primary" type="button" :disabled="blocked || !pending.length" @click="runtimeAction('apply')">Применить<Icon name="arrow"/></button></div></div>
+            <div class="panel-foot"><div><strong>{{ pending.length ? 'Есть изменения для применения' : 'Нет ожидающих изменений' }}</strong><small>Сохранение настроек не меняет трафик. Применение и откат затрагивают все порты.</small></div><div class="actions"><button class="button" type="button" :disabled="blocked || !status.previous" @click="runtimeAction('rollback')"><Icon name="rollback"/>Откатить</button><button class="button primary" type="button" :disabled="blocked || !pending.length || !status.desired.length" @click="runtimeAction('apply')">Применить<Icon name="arrow"/></button></div></div>
           </section>
           <section class="panel check-panel" aria-labelledby="check-heading"><div class="panel-head"><div><h2 id="check-heading">Последняя проверка</h2><p>{{ safeMessage(status.check || '') || 'Нет данных о проверке.' }}</p></div><button class="button" type="button" :disabled="blocked || status.state !== 'running'" @click="runtimeAction('test')"><Icon name="activity"/>Проверить подключения</button></div><div class="check-meta">Результат изменения <time>{{ dateLabel(status.lastChange) }}</time></div></section>
         </template>
@@ -277,7 +286,7 @@ function dateLabel(value: string) {
 
         <template v-else>
           <section class="panel" aria-labelledby="runtime-heading"><div class="panel-head"><div><h2 id="runtime-heading">Ядро Xray</h2><p>Один процесс обслуживает все подключения Argus.</p></div><span :class="['health', stateInfo.tone]"><i></i>{{ stateInfo.label }}</span></div><dl class="settings-list"><div><dt>Версия</dt><dd><code>{{ status.version || '—' }}</code></dd></div><div><dt>Путь к бинарному файлу</dt><dd><code>{{ status.binary || '—' }}</code></dd></div><div><dt>PID</dt><dd><code>{{ status.pid > 0 ? status.pid : '—' }}</code></dd></div><div><dt>Ревизия настроек / поколение Xray</dt><dd><code>{{ status.revision }} / {{ status.generation }}</code></dd></div></dl><div class="panel-foot"><div><strong>Управление процессом</strong><small>Запуск и перезапуск используют подтверждённую конфигурацию.</small></div><div class="actions"><button class="button" type="button" :disabled="blocked || status.state === 'running' || !status.confirmed.length" @click="runtimeAction('start')"><Icon name="play"/>Запустить</button><button class="button" type="button" :disabled="blocked || status.state === 'stopped' || status.state === 'unavailable'" @click="runtimeAction('stop')"><Icon name="stop"/>Остановить</button><button class="button" type="button" :disabled="blocked || !status.confirmed.length" @click="runtimeAction('restart')"><Icon name="refresh"/>Перезапустить</button></div></div></section>
-          <section class="panel" aria-labelledby="endpoints-heading"><div class="panel-head"><div><h2 id="endpoints-heading">Адреса и порты</h2><p>UDP relay задаётся отдельно от адреса прослушивания.</p></div><button class="button" type="button" :disabled="blocked || !availableNodes.length" @click="openRoute()"><Icon name="plus"/>Добавить</button></div><div v-if="status.desired.length" class="settings-routes"><article v-for="route in status.desired" :key="route.name" class="setting-route"><strong class="mono">{{ route.name }}</strong><RouteValue :route="route" :node="nodeFor(route)"/><div class="actions"><button type="button" class="button small" :disabled="blocked" @click="openRoute(route)"><Icon name="edit"/>Изменить</button><button type="button" class="button square small" :aria-label="`Удалить подключение ${route.name}`"  :title="status.desired.length === 1 && status.confirmed.length ? 'Нельзя применить пустую конфигурацию. Чтобы отключить трафик, остановите Xray.' : 'Удалить подключение'" :disabled="blocked || (status.desired.length === 1 && !!status.confirmed.length)" @click="removeRoute(route.name)"><Icon name="trash"/></button></div></article></div><div v-else class="empty"><span class="tile"><Icon name="link"/></span><strong>Нет желаемых подключений</strong><p>{{ availableNodes.length ? 'Добавьте подключение, чтобы настроить SOCKS5-вход.' : 'Сначала добавьте подписку с серверами.' }}</p></div></section>
+          <section class="panel" aria-labelledby="endpoints-heading"><div class="panel-head"><div><h2 id="endpoints-heading">Адреса и порты</h2><p>UDP relay задаётся отдельно от адреса прослушивания.</p></div><button class="button" type="button" :disabled="blocked || !availableNodes.length" @click="openRoute()"><Icon name="plus"/>Добавить</button></div><div v-if="status.desired.length" class="settings-routes"><article v-for="route in status.desired" :key="route.name" class="setting-route"><strong class="mono">{{ route.name }}</strong><RouteValue :route="route" :node="nodeFor(route)"/><div class="actions"><button type="button" class="button small" :disabled="blocked" @click="openRoute(route)"><Icon name="edit"/>Изменить</button><button type="button" class="button square small" :aria-label="`Удалить подключение ${route.name}`"  :title="status.desired.length === 1 && status.confirmed.length && status.state !== 'stopped' ? 'Нельзя применить пустую конфигурацию. Чтобы отключить трафик, остановите Xray.' : 'Удалить подключение'" :disabled="blocked || (status.desired.length === 1 && !!status.confirmed.length && status.state !== 'stopped')" @click="removeRoute(route.name)"><Icon name="trash"/></button></div></article></div><div v-else class="empty"><span class="tile"><Icon name="link"/></span><strong>Нет желаемых подключений</strong><p>{{ availableNodes.length ? 'Добавьте подключение, чтобы настроить SOCKS5-вход.' : 'Сначала добавьте подписку с серверами.' }}</p></div></section>
         </template>
       </div>
     </main>
@@ -302,10 +311,15 @@ function dateLabel(value: string) {
         <label>Идентификатор<input v-model="editor.id" :readonly="editor.edit" :disabled="busy" required maxlength="48" pattern="[A-Za-z0-9_\-]{1,48}" autocomplete="off" spellcheck="false"></label>
         <p v-if="!editor.edit" class="field-note">До 48 символов: латинские буквы, цифры, дефис и подчёркивание.</p>
         <label>Тип источника<select v-model="editor.remote" :disabled="busy"><option :value="true">HTTPS-подписка</option><option :value="false">Локальный файл</option></select></label>
-        <label v-if="editor.remote">{{ editor.edit ? 'Новый URL подписки' : 'URL подписки' }}<input ref="sourceUrl" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required :disabled="busy"></label>
+        <template v-if="editor.remote">
+          <label>{{ editor.hasSavedURL ? 'Новый URL подписки (необязательно)' : 'URL подписки' }}<input ref="sourceUrl" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" :required="!editor.hasSavedURL" :disabled="busy"></label>
+          <p v-if="editor.hasSavedURL" class="field-note">Оставьте URL пустым, чтобы сохранить текущий адрес.</p>
+          <label>User-Agent<input v-model="editor.userAgent" type="text" :placeholder="defaultUserAgent" autocomplete="off" autocapitalize="none" spellcheck="false" :disabled="busy"></label>
+          <p class="field-note">До {{ maxUserAgentLength }} печатных символов ASCII. Пустое поле — {{ defaultUserAgent }}.</p>
+        </template>
         <label v-else>Текстовый файл<input ref="sourceFile" type="file" required :disabled="busy"></label>
         <p v-if="formError" class="banner error" role="alert"><Icon name="alert"/>{{ formError }}</p>
-        <div class="modal-actions"><button class="button" type="button" :disabled="busy" @click="closeEditor">Отмена</button><button class="button primary" type="submit" :disabled="busy">{{ busy ? 'Чтение…' : 'Импортировать' }}</button></div>
+        <div class="modal-actions"><button class="button" type="button" :disabled="busy" @click="closeEditor">Отмена</button><button class="button primary" type="submit" :disabled="busy">{{ busy ? 'Чтение…' : editor.remote ? 'Сохранить' : 'Импортировать' }}</button></div>
       </form>
     </Modal>
 

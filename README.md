@@ -179,10 +179,15 @@ Use one UTF-8 line (12–72 bytes) from a 0600 file or a password manager pipe:
 No default password. Without a hash the panel is disabled. A bcrypt hash (cost
 12) goes in `config/secrets.json`; changing it requires the exclusive writer
 lock. A restart revokes all in-memory sessions. `ARGUS_WEB=off` keeps only Unix
-control. Otherwise use `http://127.0.0.1:8090/` (override: `ARGUS_WEB` numeric
-loopback IP:port). For remote use, forward the same loopback address and port
-through SSH; use the exact numeric host, not a DNS alias. No network-wide HTTP
-listener, reverse proxy trust, TLS termination or port opening is configured.
+control. Default: `http://127.0.0.1:8090/`. Prefer SSH forwarding to that exact
+numeric origin. To persist a different listener, stop the manager and run
+`./argus web-listen 192.168.1.1:8090` as its service account, then start it.
+`ARGUS_WEB` overrides the stored address. Only numeric loopback, RFC1918 and
+IPv6 ULA addresses with a nonzero port are accepted, not wildcards or public IPs.
+Choose an assigned IP and free port. Use the same command with `127.0.0.1:8090`
+to revert. LAN mode is plaintext HTTP, including credentials and subscription
+URLs. Restrict access to trusted clients; binding alone does not filter routed
+traffic. No firewall changes, TLS termination or reverse proxy trust are added.
 Use a trusted workstation/browser: cookies are not port-isolated. Do not share
 this host with untrusted local HTTP servers. Never share credentials in logs.
 
@@ -199,13 +204,16 @@ arbitrary executable or command supplied by the browser.
   the last endpoint is a summary, not an audit history. Filtering is client-side.
 - PUT `/subscriptions/{id}` with `url` (HTTPS) or `text` (file content), POST
   `/subscriptions/{id}/refresh` for remote sources, DELETE `/subscriptions/{id}`.
-  PUT replaces the source type; the legacy CLI file import keeps a saved URL.
+  HTTPS accepts `userAgent` (up to 256 printable ASCII bytes; blank resets to
+  `Argus`). PUT with just `userAgent` plus counters updates the existing HTTPS
+  source without sending its URL or fetching until the next refresh.
+  PUT with a URL or text replaces the source type; the legacy CLI file import keeps a saved URL.
   Shared IDs survive removal of one provider. Removal cannot strand a desired,
   confirmed or previous route. Partial refresh preserves missing references.
 - PUT `/routes/{name}` with `name,node,listen,relay,port`; DELETE the same path
   to remove a desired entry. Empty configurations cannot be applied; once a
-  confirmed configuration exists, keep at least one desired route. Use stop
-  to pause traffic. Review changes before applying them to every listener.
+  confirmed configuration exists, stop Xray before deleting the last desired
+  route. Start still uses the confirmed snapshot; recreate and apply to replace it. Review changes before applying them to every listener.
 - POST `/runtime/{apply|rollback|test|start|stop|restart}`; POST `/logout`.
   Check summaries are in memory. Refresh manually to see CLI activity.
 
