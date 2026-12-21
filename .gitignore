@@ -1,0 +1,4 @@
+.argus-work/
+build/
+__pycache__/
+*.py[cod]

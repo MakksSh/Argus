@@ -1,0 +1,4 @@
+# Synthetic mixed subscription fixture. Credentials and hosts are fictional.
+vless://11111111-1111-4111-8111-111111111111@edge-a.example.invalid:443?encryption=none&security=tls&sni=edge-a.example.invalid#Example%20TLS%20Node
+trojan://synthetic-password@edge-b.example.invalid:8443?sni=edge-b.example.invalid#Second%20Synthetic%20Node
+this-is-not-a-share-link

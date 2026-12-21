@@ -1,0 +1,75 @@
+name: Argus release
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version from main (X.Y.Z, without v)
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  INPUT_VERSION: ${{ inputs.version }}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      channel: ${{ steps.meta.outputs.channel }}
+      configured: ${{ steps.meta.outputs.configured }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: meta
+        run: bash scripts/release.sh info >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26.12.1'
+          package-manager-cache: false
+      - name: Validate, package and exercise both installation and traffic paths
+        env:
+          ARGUS_VERSION: ${{ steps.meta.outputs.version }}
+          ARGUS_COMMIT: ${{ github.sha }}
+        run: bash scripts/ci.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-${{ github.sha }}
+          path: |
+            build/argus-linux-*.tar.gz
+            build/SHA256SUMS
+            build/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: build
+    if: github.repository == 'MakksSh/Argus' && needs.build.outputs.configured == 'true'
+    environment: argus-${{ needs.build.outputs.channel }}
+    concurrency: argus-publish-${{ needs.build.outputs.channel }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-${{ github.sha }}
+          path: build
+      - name: Sign and verify against installer pin
+        env:
+          RELEASE_KEY: ${{ secrets.ARGUS_SIGNING_KEY }}
+        run: bash scripts/release.sh sign
+      - name: Publish ${{ needs.build.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release.sh publish
