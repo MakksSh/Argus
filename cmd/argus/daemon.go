@@ -61,7 +61,7 @@ func route(root string, args []string) error {
 		defer cancel()
 		return supervisor.Serve(ctx, root, binary)
 	}
-	service := args[0] == "web-listen" || args[0] == "web-password" || args[0] == "daemon" || args[0] == "service-init"
+	service := args[0] == "web-proxy" || args[0] == "web-listen" || args[0] == "web-password" || args[0] == "daemon" || args[0] == "service-init"
 	if !offline && !service {
 		if _, e := os.Lstat(filepath.Join(root, socketName)); e == nil {
 			req, e := prepare(args)
@@ -79,6 +79,21 @@ func route(root string, args []string) error {
 	}
 	defer dir.Close()
 	switch args[0] {
+	case "web-proxy":
+		var origin string
+		var peers []string
+		switch {
+		case len(args) == 2 && args[1] == "off":
+		case len(args) >= 3:
+			origin, peers = args[1], args[2:]
+		default:
+			return errors.New("usage: argus web-proxy https://domain[:port] IP [IP ...] | off")
+		}
+		repo, err := core.Open(root)
+		if err != nil {
+			return err
+		}
+		return repo.SetWebProxy(origin, peers)
 	case "web-listen":
 		if len(args) != 2 {
 			return errors.New("usage: argus web-listen IP:PORT")

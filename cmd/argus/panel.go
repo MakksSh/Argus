@@ -11,7 +11,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,9 +49,12 @@ func webPassword(root string) error {
 type session struct {
 	csrf    string
 	expires time.Time
+	secure  bool
 }
 type panel struct {
 	root, host, hash string
+	publicURL        string
+	trustedProxies   []string
 	assets           http.Handler
 	fetch            subscriptionFetcher
 	writer           sync.Mutex // shared by HTTP and Unix transport for the entire operation
@@ -79,11 +84,14 @@ func (p *panel) start(onFailure func()) (func(), error) {
 	if _, e = bcrypt.Cost([]byte(secrets.PasswordHash)); e != nil {
 		return nil, errors.New("configure web-password locally before enabling HTTP")
 	}
+	cfg, e := repo.Settings()
+	if e != nil {
+		return nil, e
+	}
+	if e = p.configureProxy(cfg); e != nil {
+		return nil, e
+	}
 	if addr == "" {
-		cfg, e := repo.Settings()
-		if e != nil {
-			return nil, e
-		}
 		addr = cfg.WebListen
 	}
 	ap, e := core.WebAddress(addr)
@@ -123,12 +131,43 @@ func body(w http.ResponseWriter, r *http.Request, v any, size int64) bool {
 	dec.DisallowUnknownFields()
 	return dec.Decode(v) == nil && dec.Decode(new(any)) == io.EOF
 }
+func (p *panel) configureProxy(cfg core.Settings) error {
+	var err error
+	p.publicURL, p.trustedProxies, err = core.ProxySettings(cfg.PublicURL, cfg.TrustedProxies)
+	return err
+}
+
+// Only the TCP peer can confer proxy trust. Forwarded client and host
+// headers never select the origin. Direct IP access ignores proxy headers.
+func (p *panel) requestOrigin(r *http.Request) string {
+	if r.Host == p.host {
+		if r.TLS != nil {
+			return "https://" + p.host
+		}
+		return "http://" + p.host
+	}
+	authority := strings.TrimPrefix(p.publicURL, "https://")
+	if authority == "" || !(strings.EqualFold(r.Host, authority) || (!strings.Contains(authority, ":") && strings.EqualFold(r.Host, authority+":443"))) {
+		return ""
+	}
+	peer, e := netip.ParseAddrPort(r.RemoteAddr)
+	if e != nil || !slices.Contains(p.trustedProxies, peer.Addr().Unmap().String()) {
+		return ""
+	}
+	proto := r.Header.Values("X-Forwarded-Proto")
+	if len(proto) != 1 || proto[0] != "https" {
+		return ""
+	}
+	return p.publicURL
+}
+
 func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	if r.Host != p.host || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+	origin := p.requestOrigin(r)
+	if origin == "" || r.URL.RawQuery != "" || r.URL.RawPath != "" {
 		problem(w, 403, "Недопустимый адрес")
 		return
 	}
@@ -142,18 +181,15 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, "Не найдено")
 		return
 	}
+	secure := strings.HasPrefix(origin, "https://")
 	if r.Method != "GET" {
-		scheme := "http://"
-		if r.TLS != nil {
-			scheme = "https://"
-		}
-		if r.Header.Get("Origin") != scheme+p.host || strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]) != "application/json" {
+		if len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != origin || strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]) != "application/json" {
 			problem(w, 403, "Требуется запрос из панели Argus")
 			return
 		}
 	}
 	if path == "login" && r.Method == "POST" {
-		p.login(w, r)
+		p.login(w, r, secure)
 		return
 	}
 	cookie, e := r.Cookie("argus_session")
@@ -164,7 +200,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.auth.Lock()
 	s, ok := p.sessions[cookie.Value]
 	p.auth.Unlock()
-	if !ok || time.Now().After(s.expires) {
+	if !ok || s.secure != secure || time.Now().After(s.expires) {
 		problem(w, 401, "Сессия истекла")
 		return
 	}
@@ -176,7 +212,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.auth.Lock()
 		delete(p.sessions, cookie.Value)
 		p.auth.Unlock()
-		setCookie(w, r, "", -1)
+		setCookie(w, secure, "", -1)
 		respond(w, 200, struct{}{})
 		return
 	}
@@ -199,10 +235,10 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.operation(w, r.Method, path, s.csrf, input)
 }
-func setCookie(w http.ResponseWriter, r *http.Request, id string, age int) {
-	http.SetCookie(w, &http.Cookie{Name: "argus_session", Value: id, Path: "/api/v1", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, MaxAge: age})
+func setCookie(w http.ResponseWriter, secure bool, id string, age int) {
+	http.SetCookie(w, &http.Cookie{Name: "argus_session", Value: id, Path: "/api/v1", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secure, MaxAge: age})
 }
-func (p *panel) login(w http.ResponseWriter, r *http.Request) {
+func (p *panel) login(w http.ResponseWriter, r *http.Request, secure bool) {
 	var input struct {
 		Password string `json:"password"`
 	}
@@ -233,8 +269,8 @@ func (p *panel) login(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	id := token()
-	s := session{token(), now.Add(8 * time.Hour)}
+	s := session{csrf: token(), expires: now.Add(8 * time.Hour), secure: secure}
 	p.sessions[id] = s
-	setCookie(w, r, id, 28800)
+	setCookie(w, secure, id, 28800)
 	respond(w, 200, map[string]string{"csrf": s.csrf})
 }

@@ -27,12 +27,14 @@ type Connection struct {
 }
 
 type Settings struct {
-	Revision      uint64       `json:"revision"`
-	WebListen     string       `json:"web_listen"`
-	CheckURL      string       `json:"check_url,omitempty"`
-	CheckDNS      string       `json:"check_dns,omitempty"`
-	Subscriptions []string     `json:"subscriptions"`
-	Connections   []Connection `json:"connections"`
+	Revision       uint64       `json:"revision"`
+	WebListen      string       `json:"web_listen"`
+	PublicURL      string       `json:"public_url,omitempty"`
+	TrustedProxies []string     `json:"trusted_proxies,omitempty"`
+	CheckURL       string       `json:"check_url,omitempty"`
+	CheckDNS       string       `json:"check_dns,omitempty"`
+	Subscriptions  []string     `json:"subscriptions"`
+	Connections    []Connection `json:"connections"`
 }
 
 type Secrets struct {

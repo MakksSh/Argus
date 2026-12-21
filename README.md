@@ -187,7 +187,26 @@ IPv6 ULA addresses with a nonzero port are accepted, not wildcards or public IPs
 Choose an assigned IP and free port. Use the same command with `127.0.0.1:8090`
 to revert. LAN mode is plaintext HTTP, including credentials and subscription
 URLs. Restrict access to trusted clients; binding alone does not filter routed
-traffic. No firewall changes, TLS termination or reverse proxy trust are added.
+traffic. Argus never changes the firewall or terminates TLS itself.
+
+Optional HTTPS reverse proxy (disabled by default): with the manager stopped,
+use the same service account and `ARGUS_WORKDIR` as above:
+
+```sh
+./argus web-proxy https://panel.example 192.168.1.2
+# To remove the proxy allowance: ./argus web-proxy off
+```
+
+Start the manager again. This replaces `public_url` and `trusted_proxies` but
+leaves `web_listen` intact. Use a single HTTPS domain (optional port, no path)
+and exact space-separated proxy source IPs (private or loopback, not CIDRs).
+Use the TCP peer seen by Argus, not the browser address or an entire NAT gateway.
+Preserve the public Host and original Origin. The proxy must terminate TLS,
+redirect HTTP to HTTPS and **overwrite** `X-Forwarded-Proto` with one `https`
+value. Client-IP and forwarded-host headers are not trusted. Proxy sessions
+use Secure cookies and cannot be used over direct HTTP. Direct numeric access
+remains enabled; restrict it and the plaintext upstream link using network policy.
+Disable proxy mode before reverting to a version without these settings.
 Use a trusted workstation/browser: cookies are not port-isolated. Do not share
 this host with untrusted local HTTP servers. Never share credentials in logs.
 

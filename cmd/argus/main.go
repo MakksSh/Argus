@@ -31,6 +31,7 @@ func main() {
 	subscription.SilenceCoreLogs()
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "help") {
 		fmt.Println(`argus web-listen IP:PORT (manager stopped)
+argus web-proxy https://domain[:port] IP [IP ...] | off (manager stopped)
 argus web-password < PRIVATE_FILE  (manager stopped; 12-72 UTF-8 bytes)
 argus service-init | xray-service | daemon [--supervised]
 argus [--offline] COMMAND  (auto-connect to private argus.sock; config commands offline)

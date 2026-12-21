@@ -20,6 +20,8 @@ with tempfile.TemporaryDirectory() as root:
     password = secrets.token_hex(20)
     subprocess.run([binary, 'web-password'], input=password.encode(), env=env, check=True)
     assert password not in Path(root,'config/secrets.json').read_text()
+    public = 'https://panel.example'
+    subprocess.run([binary, 'web-proxy', public, '127.0.0.1'], env=env, check=True)
     manager = subprocess.Popen([binary, 'daemon'], env=env)
     try:
         for _ in range(300):
@@ -36,11 +38,26 @@ with tempfile.TemporaryDirectory() as root:
             conn.close()
             assert resp.status == code, (path, resp.status, code)
             assert password.encode() not in raw and b'vless://' not in raw and b'outbound' not in raw
+            if path in ('login','logout') and code == 200:
+                assert ('; Secure' in resp.getheader('Set-Cookie')) == (headers['Origin'] == public)
             if path == 'login' and code == 200:
                 cookie = resp.getheader('Set-Cookie')
                 assert 'HttpOnly' in cookie and 'SameSite=Strict' in cookie
                 headers['Cookie'] = cookie.split(';')[0]
             return json.loads(raw)
+        direct = headers.copy()
+        headers.update({'Host':'panel.example', 'Origin':public, 'X-Forwarded-Proto':'https'})
+        request('status', code=401)
+        request('status', code=403, extra={'X-Forwarded-Proto':'http'})
+        request('login', {'password':password}, 403, extra={'Origin':'http://'+host})
+        request('login', {'password':password})
+        request('status', code=401, extra={'Host':host})
+        csrf = request('status')['csrf']
+        request('logout', {}, 403)
+        request('logout', {}, extra={'X-CSRF-Token':csrf})
+        request('status', code=401)
+        print('PASS: trusted domain, HTTPS cookie, direct session isolation, origin, CSRF, logout')
+        headers = direct
         request('status', code=401)
         request('login', {'password':password},403,extra={'Origin':'https://example.invalid'})
         request('login', {'password':'wrong'},401)
