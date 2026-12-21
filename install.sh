@@ -8,8 +8,8 @@ argus_install() (
     repository=MakksSh/Argus
     base=/usr/libexec/argus
     # Ed25519 public key bodies, set by scripts/setup-signing.sh before publication.
-    dev_key=UNCONFIGURED
-    stable_key=UNCONFIGURED
+    dev_key=MCowBQYDK2VwAyEACa51QqfmRz+F2mCDUmOftnqUFIZpbJ17fvlLl+NOVAs=
+    stable_key=MCowBQYDK2VwAyEA9xNfH77dW5/UJAXz+iaGe8gGITDut0ZQz4j8eJW7He4=
     die() { printf 'argus: %s\n' "$*" >&2; exit 1; }
     usage() { echo 'install.sh [--channel stable|dev | --version TAG] [--check] [--dry-run] [--force] [--no-restart | --allow-xray-restart]'; }
     channel= tag= flags= check=0 no_restart=0 allow=0
