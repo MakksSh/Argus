@@ -4,6 +4,24 @@ Named SOCKS5 listeners with explicit nodes, one shared Xray process and no direc
 
 Status: `active` · Linux CLI alpha · Maintainer: [MakksSh](https://github.com/MakksSh). Operational and build instructions are below.
 
+## Releases and OpenWrt
+
+Read [release operations](docs/releases.md) before first publication. Only use the
+installer after the maintainer has pinned both release keys and published the
+selected channel. No build or router credentials are required on the device.
+
+```sh
+url=https://raw.githubusercontent.com/MakksSh/Argus/main/install.sh
+curl -fsSL "$url" | sh                         # newest stable
+curl -fsSL "$url" | sh -s -- --channel dev     # newest development prerelease
+curl -fsSL "$url" | sh -s -- --version v0.1.0 # example exact tag
+argusctl version
+argusctl update --check
+argusctl update --dry-run
+argusctl update --no-restart
+argusctl downgrade --previous                 # software, NOT route rollback
+```
+
 ## Run from the extracted bundle
 
 ```sh
@@ -18,7 +36,7 @@ read -r NODE
 ./argus config validate --file "$ARGUS_WORKDIR/preview.json"
 ```
 
-Use a new preview filename each time. This is a standalone secret Xray JSON. Validation invokes `xray run -test -config` without starting traffic. To fetch instead of importing, use `./argus subscription fetch --url-file /private/provider.url` (owner-only regular file, HTTPS port 443, User-Agent Argus, no redirects, 4 MiB limit). No automatic refresh. Never publish the URL, source, state folder or exports. Use only a trusted provider. The catalog is replaced on a successful, even partial, import; zero valid entries preserve it. Review per-line errors. IDs ignore display names; credential or connection changes can require a new selection. Entries with the same computed ID count as skipped. VMess with omitted encryption and explicit `encryption=auto` now share an ID. Only supported link options are accepted; raw provider configs, unsupported masks, legacy XHTTP scMaxConcurrentPosts and unrecognized options are rejected.
+Use a new preview filename each time. This is a standalone secret Xray JSON. Validation invokes `xray run -test -config` without starting traffic. To fetch instead of importing, use `./argus subscription fetch --url-file /private/provider.url` (owner-only regular file, HTTPS port 443, User-Agent `Argus/XrayManager/github.com/MakksSh/Argus`, no redirects, 4 MiB limit). No automatic refresh. Never publish the URL, source, state folder or exports. Use only a trusted provider. The catalog is replaced on a successful, even partial, import; zero valid entries preserve it. Review per-line errors. IDs ignore display names; credential or connection changes can require a new selection. Entries with the same computed ID count as skipped. VMess with omitted encryption and explicit `encryption=auto` now share an ID. Only supported link options are accepted; raw provider configs, unsupported masks, legacy XHTTP scMaxConcurrentPosts and unrecognized options are rejected.
 
 LAN opt-in: pass both `--listen 192.168.10.1 --udp-address 192.168.10.1` with your own local RFC1918 address on generate and apply. This exposes an unauthenticated proxy to every client allowed by existing network policy. No firewall changes.
 
@@ -224,7 +242,7 @@ arbitrary executable or command supplied by the browser.
 - PUT `/subscriptions/{id}` with `url` (HTTPS) or `text` (file content), POST
   `/subscriptions/{id}/refresh` for remote sources, DELETE `/subscriptions/{id}`.
   HTTPS accepts `userAgent` (up to 256 printable ASCII bytes; blank resets to
-  `Argus`). PUT with just `userAgent` plus counters updates the existing HTTPS
+  `Argus/XrayManager/github.com/MakksSh/Argus`). PUT with just `userAgent` plus counters updates the existing HTTPS
   source without sending its URL or fetching until the next refresh.
   PUT with a URL or text replaces the source type; the legacy CLI file import keeps a saved URL.
   Shared IDs survive removal of one provider. Removal cannot strand a desired,

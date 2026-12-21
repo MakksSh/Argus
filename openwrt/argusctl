@@ -1,0 +1,47 @@
+#!/bin/ash
+set -eu
+umask 077
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH ARGUS_WORKDIR=/opt/argus ARGUS_XRAY=/usr/libexec/argus/xray
+base=/usr/libexec/argus
+bin=$base/argus
+case ${1:-status} in
+  version) exec "$bin" version ;;
+  update)
+    shift
+    # The local installer inherits this channel only when no selector was given.
+    case " $* " in *' --channel '*|*' --version '*) ;; *) set -- --channel "$(cat "$base/current/CHANNEL")" "$@";; esac
+    exec /bin/sh "$base/current/install.sh" "$@" ;;
+  downgrade)
+    shift
+    [ "${1:-}" = --previous ] || { echo 'Use downgrade --previous' >&2; exit 1; }
+    exec /bin/sh "$base/current/install-local.sh" "$@" ;;
+  passwd|web-listen|web-proxy)
+    [ "$(id -u)" = 0 ] || exit 1
+    exec 9< "$base"; flock -n 9 || { echo 'Update in progress' >&2; exit 1; }
+    case $1 in
+      passwd)
+        [ "$#" = 1 ] && [ -t 0 ] || { echo 'Requires interactive SSH' >&2; exit 1; }
+        printf 'New Argus password (12-72 UTF-8 bytes): ' >&2
+        IFS= read -rs first
+        printf '\nRepeat password: ' >&2
+        IFS= read -rs second
+        printf '\n' >&2
+        [ "$first" = "$second" ] && [ ${#first} -ge 12 ] && [ ${#first} -le 72 ] || { echo 'Mismatch or invalid length' >&2; exit 1; }
+        unset second
+        set -- web-password ;;
+    esac
+    run_config() { start-stop-daemon -S -p /var/run/argus-oneshot.pid -c argus:argus -x "$bin" -- "$@" 9<&-; }
+    if /etc/init.d/argus running; then
+        /etc/init.d/argus stop 9<&-
+        trap '/etc/init.d/argus start 9<&-' EXIT
+        i=0
+        while [ -S "$ARGUS_WORKDIR/argus.sock" ] && [ "$i" -lt 20 ]; do sleep 1; i=$((i+1)); done
+    fi
+    if [ "$1" = web-password ]; then printf '%s\n' "$first" | run_config "$@"; else run_config "$@"; fi ;;
+  status|connections|nodes|test|apply|rollback|start|stop|restart|select)
+    [ -S "$ARGUS_WORKDIR/argus.sock" ] || { echo 'Manager unavailable' >&2; exit 1; }
+    if [ "$#" = 0 ]; then set -- status; fi
+    exec "$bin" "$@" ;;
+  *) echo 'argusctl passwd | web-listen | web-proxy | status | nodes list | connections | select | apply | test | rollback | start | stop | restart | version | update | downgrade --previous' >&2; exit 1;;
+esac

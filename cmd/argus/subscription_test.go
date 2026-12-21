@@ -106,7 +106,7 @@ func TestSubscriptionUserAgentEditAndPersistence(t *testing.T) {
 			t.Fatalf("want remote subscription with User-Agent %q, got HTTP %d: %s", want, res.Code, res.Body)
 		}
 	}
-	assertUserAgent(p, "Argus")
+	assertUserAgent(p, "Argus/XrayManager/github.com/MakksSh/Argus")
 	const custom = "Test Client/4.2 (Argus fixture)"
 	res := sourceRequest(t, p, http.MethodPut, "subscriptions/default", map[string]any{"userAgent": custom})
 	if res.Code != http.StatusOK {
@@ -131,7 +131,7 @@ func TestSubscriptionUserAgentEditAndPersistence(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("UA reset returned HTTP %d: %s", res.Code, res.Body)
 	}
-	assertUserAgent(sourcePanel(root), "Argus")
+	assertUserAgent(sourcePanel(root), "Argus/XrayManager/github.com/MakksSh/Argus")
 }
 
 func TestSubscriptionUserAgentRejectsInvalidInput(t *testing.T) {

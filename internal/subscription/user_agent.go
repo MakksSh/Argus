@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const DefaultUserAgent = "Argus"
+const DefaultUserAgent = "Argus/XrayManager/github.com/MakksSh/Argus"
 const MaxUserAgent = 256
 
 var ErrUserAgent = errors.New("User-Agent must be at most 256 printable ASCII bytes")

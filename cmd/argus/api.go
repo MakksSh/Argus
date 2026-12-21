@@ -271,7 +271,7 @@ func (p *panel) view(w http.ResponseWriter, path, csrf string, r *core.Repositor
 			}
 		}
 		binary, _ := engine.Binary()
-		respond(w, 200, map[string]any{"csrf": csrf, "state": status, "pid": pid, "version": binaryVersion(binary), "binary": binary, "revision": cfg.Revision, "generation": s.Generation, "desired": append([]core.Connection{}, cfg.Connections...), "confirmed": append([]core.Connection{}, s.Current.Routes()...), "previous": s.Previous != nil, "lastChange": s.LastChange, "check": p.check, "error": p.lastError, "subscriptions": sources, "nodes": nodes})
+		respond(w, 200, map[string]any{"csrf": csrf, "state": status, "pid": pid, "argusVersion": buildVersion, "channel": buildChannel, "commit": buildCommit, "version": binaryVersion(binary), "binary": binary, "revision": cfg.Revision, "generation": s.Generation, "desired": append([]core.Connection{}, cfg.Connections...), "confirmed": append([]core.Connection{}, s.Current.Routes()...), "previous": s.Previous != nil, "lastChange": s.LastChange, "check": p.check, "error": p.lastError, "subscriptions": sources, "nodes": nodes})
 	default:
 		problem(w, 404, "Не найдено")
 	}

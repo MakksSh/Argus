@@ -60,3 +60,6 @@ test('runtime, logout and deletions all carry both counters', () => {
     assert.deepEqual(JSON.parse(String(init.body)), guard);
   }
 });
+
+import { defaultUserAgent } from '../src/model.ts';
+test('default provider identification', () => { assert.equal(defaultUserAgent, 'Argus/XrayManager/github.com/MakksSh/Argus'); });

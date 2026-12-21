@@ -16,6 +16,14 @@ xray_commit=676eaf66f8f05d4d558ee7a74b4736623d3feeb9 # v26.11.9
 xray_url=https://github.com/XTLS/Xray-core.git
 libxray_version=v1.261109.0
 arches=(amd64 arm64)
+version=${ARGUS_VERSION:-local}
+commit=${ARGUS_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}
+[[ $commit == unknown || $commit =~ ^[a-f0-9]{40}$ ]] || fail 'Invalid commit'
+if [[ $version == local ]]; then channel=local
+elif [[ $version =~ ^dev-[a-f0-9]{12}$ && $version == dev-${commit:0:12} ]]; then channel=dev
+elif [[ $version =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then channel=stable
+else fail 'Invalid release tag'; fi
+[[ $channel == local || $commit != unknown ]] || fail 'Release requires commit'
 
 export LC_ALL=C TZ=UTC
 export CGO_ENABLED=0 GOOS=linux GOAMD64=v1 GOARM64=v8.0
@@ -62,7 +70,7 @@ for arch in "${arches[@]}"; do
         -o "$bundle/xray" ./main
     if [[ $target == package ]]; then
         GOARCH=$arch "$go" -C "$root" build "${flags[@]}" -modfile="$stage/argus.mod" \
-            -ldflags="$ldflags" -o "$bundle/argus" ./cmd/argus
+            -ldflags="$ldflags -X main.buildVersion=$version -X main.buildChannel=$channel -X main.buildCommit=$commit" -o "$bundle/argus" ./cmd/argus
     fi
 done
 
@@ -71,6 +79,8 @@ if [[ $target == package ]]; then
     lib_dir=$("$go" -C "$root" list -mod=readonly -modfile="$stage/argus.mod" -m \
         -f "{{if and (not .Replace) (eq .Version \"$libxray_version\")}}{{.Dir}}{{end}}" github.com/xtls/libxray)
     [[ -n $lib_dir ]] || fail "Expected libXray $libxray_version without a module replacement."
+    printf '{"version":"%s","channel":"%s","commit":"%s","xray_version":"26.11.9","xray_commit":"%s","storage_version":1,"min_storage_version":1,"supervisor_abi":1}\n' \
+        "$version" "$channel" "$commit" "$xray_commit" > "$stage/manifest.json"
     archives=()
     for arch in "${arches[@]}"; do
         name=argus-linux-$arch
@@ -85,14 +95,16 @@ if [[ $target == package ]]; then
         install -m 0644 web/node_modules/vue/LICENSE "$bundle/LICENSE.vue"
         install -d -m 0755 "$bundle/openwrt"
         install -m 0755 openwrt/argus openwrt/argus-xray "$bundle/openwrt/"
+        install -m 0755 openwrt/argusctl install.sh scripts/install-local.sh "$bundle/"
+        install -m 0644 "$stage/manifest.json" "$bundle/"
         chmod 0755 -- "$bundle/argus" "$bundle/xray"
-        (cd -- "$bundle" && sha256sum -- argus xray README.md README.xray-core.md README.libxray.md \
+        (cd -- "$bundle" && sha256sum -- argus xray argusctl install.sh install-local.sh manifest.json README.md README.xray-core.md README.libxray.md \
             LICENSE.xray-core LICENSE.libxray LICENSE.vue openwrt/argus openwrt/argus-xray > SHA256SUMS)
         tar --sort=name --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner \
             -C "$stage" -cf - -- "$name" | gzip -n -9 > "$stage/$name.tar.gz"
         archives+=("$name.tar.gz")
     done
-    (cd -- "$stage" && sha256sum -- "${archives[@]}" > SHA256SUMS)
+    (cd -- "$stage" && sha256sum -- manifest.json "${archives[@]}" > SHA256SUMS)
 fi
 
 for arch in "${arches[@]}"; do
@@ -108,5 +120,6 @@ if [[ $target == package ]]; then
     for archive in "${archives[@]}"; do
         mv -fT -- "$stage/$archive" "$build/$archive"
     done
+    mv -fT -- "$stage/manifest.json" "$build/manifest.json"
     mv -fT -- "$stage/SHA256SUMS" "$build/SHA256SUMS"
 fi

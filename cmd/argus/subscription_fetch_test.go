@@ -63,7 +63,7 @@ func TestSubscriptionUserAgentHTTPSFetch(t *testing.T) {
 		}
 	}
 	put("plain", map[string]any{"url": "https://provider.example.invalid/plain"}, http.StatusOK)
-	assertSubscriptionHit(t, hits, "/plain", "Argus")
+	assertSubscriptionHit(t, hits, "/plain", "Argus/XrayManager/github.com/MakksSh/Argus")
 	const path = "/private?token=subscription-secret"
 	const custom = "Fixture/1.2 (Exact Client)"
 	put("custom", map[string]any{"url": sourceURL, "userAgent": custom}, http.StatusOK)
@@ -75,7 +75,7 @@ func TestSubscriptionUserAgentHTTPSFetch(t *testing.T) {
 	put("custom", map[string]any{"url": sourceURL}, http.StatusOK)
 	assertSubscriptionHit(t, hits, path, custom)
 	refresh("plain")
-	assertSubscriptionHit(t, hits, "/plain", "Argus")
+	assertSubscriptionHit(t, hits, "/plain", "Argus/XrayManager/github.com/MakksSh/Argus")
 	put("custom", map[string]any{"url": "https://provider.example.invalid/unavailable", "userAgent": "Rejected/1"}, http.StatusBadGateway)
 	assertSubscriptionHit(t, hits, "/unavailable", "Rejected/1")
 	refresh("custom")
@@ -90,7 +90,7 @@ func TestSubscriptionUserAgentHTTPSFetch(t *testing.T) {
 	put("custom", map[string]any{"text": sourceLink}, http.StatusOK)
 	put("custom", map[string]any{"userAgent": "NoRemote/1"}, http.StatusConflict)
 	put("custom", map[string]any{"url": sourceURL}, http.StatusOK)
-	assertSubscriptionHit(t, hits, path, "Argus")
+	assertSubscriptionHit(t, hits, path, "Argus/XrayManager/github.com/MakksSh/Argus")
 	put("custom", map[string]any{"userAgent": custom}, http.StatusOK)
 	if res := sourceRequest(t, p, http.MethodDelete, "subscriptions/custom", nil); res.Code != http.StatusOK {
 		t.Fatalf("delete returned HTTP %d: %s", res.Code, res.Body)
@@ -100,7 +100,7 @@ func TestSubscriptionUserAgentHTTPSFetch(t *testing.T) {
 		t.Fatal("deleting the source left provider credentials or User-Agent behind")
 	}
 	put("custom", map[string]any{"url": sourceURL}, http.StatusOK)
-	assertSubscriptionHit(t, hits, path, "Argus")
+	assertSubscriptionHit(t, hits, path, "Argus/XrayManager/github.com/MakksSh/Argus")
 }
 
 func TestSubscriptionUserAgentLegacyCLIFetch(t *testing.T) {
@@ -119,7 +119,7 @@ func TestSubscriptionUserAgentLegacyCLIFetch(t *testing.T) {
 	}
 	const path = "/private?token=subscription-secret"
 	cliFetch(sourceURL)
-	assertSubscriptionHit(t, hits, path, "Argus")
+	assertSubscriptionHit(t, hits, path, "Argus/XrayManager/github.com/MakksSh/Argus")
 	const custom = "Legacy Test/3"
 	p := sourcePanel(root)
 	if res := sourceRequest(t, p, http.MethodPut, "subscriptions/default", map[string]any{"userAgent": custom}); res.Code != http.StatusOK {
@@ -133,5 +133,5 @@ func TestSubscriptionUserAgentLegacyCLIFetch(t *testing.T) {
 	cliFetch(sourceURL)
 	assertSubscriptionHit(t, hits, path, custom)
 	cliFetch("https://provider.example.invalid/new")
-	assertSubscriptionHit(t, hits, "/new", "Argus")
+	assertSubscriptionHit(t, hits, "/new", "Argus/XrayManager/github.com/MakksSh/Argus")
 }

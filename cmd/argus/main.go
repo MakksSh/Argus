@@ -26,7 +26,15 @@ import (
 
 type catalog = core.Catalog
 
+var buildVersion = "local"
+var buildChannel = "local"
+var buildCommit = "unknown"
+
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "version" || os.Args[1] == "--version") {
+		fmt.Printf("Argus %s channel=%s commit=%s\n", buildVersion, buildChannel, buildCommit)
+		return
+	}
 	syscall.Umask(0077)
 	subscription.SilenceCoreLogs()
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "help") {
